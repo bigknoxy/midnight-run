@@ -57,7 +57,11 @@ jobs:
           mkdir -p site
           cp landing.html site/index.html
           cp index.html   site/game.html
-          cp docs/screenshot.png site/screenshot.png 2>/dev/null || true
+          cp README.md site/README.md
+          cp CHANGELOG.md site/CHANGELOG.md
+          mkdir -p site/docs
+          cp docs/screenshot.jpg site/docs/screenshot.jpg
+          cp index.html site/midnight-run.html
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
