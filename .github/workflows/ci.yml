@@ -42,6 +42,7 @@ jobs:
       contents: write
       pages: write
       id-token: write
+      pull-requests: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -78,27 +79,20 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "release ${TAG} already exists - nothing to do"
-            exit 0
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git tag -a "${TAG}" -m "MIDNIGHT RUN ${TAG}"
+            git push origin "${TAG}"
+            gh release create "${TAG}" \
+              --title "MIDNIGHT RUN ${TAG}" \
+              --notes "Automated release. Attach \`index.html\` and open it in any WebGL browser - no server, no network, no dependencies." \
+              index.html
+            echo "released ${TAG}"
+          else
+            echo "release ${TAG} already exists - skipping tag/release"
           fi
 
-          git tag -a "${TAG}" -m "MIDNIGHT RUN ${TAG}"
-          git push origin "${TAG}"
-
-          {
-            echo
-            echo "## ${TAG}"
-            echo
-            echo "- Automated release of MIDNIGHT RUN."
-            echo "- Single-file WebGL build: \`index.html\` (attached) - open it offline to play."
-          } >> CHANGELOG.md
-
-          gh release create "${TAG}" \
-            --title "MIDNIGHT RUN ${TAG}" \
-            --notes "Automated release. Attach \`index.html\` and open it in any WebGL browser - no server, no network, no dependencies." \
-            index.html
-
+          # Propose the next version as a pull request. main is protected, so the
+          # bump is never pushed directly - it flows through the normal review.
           NEXT="$(python3 - <<'PY'
           import re, pathlib
           v = pathlib.Path('VERSION').read_text().strip()
@@ -106,8 +100,19 @@ jobs:
           print(f"{int(m.group(1))}.{int(m.group(2))}.{int(m.group(3))+1}" if m else "1.0.1")
           PY
           )"
+          git checkout -B chore/bump-version-${NEXT}
           echo "${NEXT}" > VERSION
+          {
+            echo
+            echo "## ${NEXT}"
+            echo
+            echo "- Automated version bump after the ${TAG} release."
+          } >> CHANGELOG.md
           git add VERSION CHANGELOG.md
           git commit -m "chore: bump version to ${NEXT}"
-          git push origin HEAD:main
-          echo "released ${TAG}, next version ${NEXT}"
+          git push --force-with-lease origin "chore/bump-version-${NEXT}:chore/bump-version-${NEXT}"
+          gh pr create \
+            --title "chore: bump version to ${NEXT}" \
+            --body "Automated patch bump after the \`${TAG}\` release. Merging this keeps \`VERSION\` in step with the published releases." \
+            --base main --head "chore/bump-version-${NEXT}" || echo "bump PR already open"
+          echo "next version proposed: ${NEXT}"
