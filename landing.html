@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>MIDNIGHT RUN — Neo-Tokyo Expressway</title>
+<meta name="description" content="An endless 3D night racer built with raw WebGL. No engine, no assets, no dependencies — just one HTML file.">
+<meta name="theme-color" content="#04060f">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏁</text></svg>">
+<style>
+  :root{--cyan:#5ff0ff;--magenta:#ff3d8b;--amber:#ffc24a;--txt:#e9f3ff;--dim:rgba(190,215,255,.55);}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#04060f;color:var(--txt);
+    font-family:"Bahnschrift","DIN Alternate","Segoe UI",Roboto,system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;overflow-x:hidden}
+  a{color:inherit}
+  #bg{position:fixed;inset:0;width:100%;height:100%;z-index:0;display:block}
+  #veil{position:fixed;inset:0;z-index:1;pointer-events:none;
+    background:radial-gradient(ellipse 90% 70% at 50% 42%,rgba(4,6,15,.15) 0%,rgba(4,6,15,.86) 72%,rgba(4,6,15,.97) 100%)}
+  #scan{position:fixed;inset:0;z-index:2;pointer-events:none;opacity:.30;mix-blend-mode:overlay;
+    background:repeating-linear-gradient(to bottom,rgba(255,255,255,.055) 0 1px,transparent 1px 3px)}
+  .wrap{position:relative;z-index:3;max-width:1080px;margin:0 auto;padding:0 6vw}
+  header{display:flex;align-items:center;justify-content:space-between;padding:28px 0}
+  .mark{font-size:12px;letter-spacing:.34em;color:var(--dim)}
+  nav a{font-size:11px;letter-spacing:.28em;text-decoration:none;color:var(--dim);margin-left:26px}
+  nav a:hover{color:var(--cyan)}
+  .hero{min-height:82vh;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center}
+  h1{margin:0;font-size:clamp(44px,10vw,132px);font-weight:200;letter-spacing:.2em;line-height:1;
+    text-shadow:0 0 46px rgba(95,240,255,.45),0 0 110px rgba(255,61,139,.30)}
+  h1 b{font-weight:600}
+  .rule{width:min(64vw,640px);height:1px;margin:26px 0 22px;
+    background:linear-gradient(90deg,transparent,rgba(95,240,255,.85),rgba(255,61,139,.6),transparent)}
+  .tag{font-size:11px;letter-spacing:.5em;color:var(--dim);text-transform:uppercase}
+  .cta{margin-top:44px;display:flex;gap:18px;flex-wrap:wrap;justify-content:center}
+  .btn{display:inline-block;padding:16px 44px;border:1px solid rgba(95,240,255,.55);text-decoration:none;
+    font-size:12px;letter-spacing:.4em;text-transform:uppercase;color:#eafcff;position:relative;overflow:hidden;
+    background:linear-gradient(180deg,rgba(95,240,255,.14),rgba(255,61,139,.08));transition:.22s}
+  .btn:hover{box-shadow:0 0 34px rgba(95,240,255,.45),inset 0 0 22px rgba(95,240,255,.18);transform:translateY(-2px)}
+  .btn.ghost{border-color:rgba(190,215,255,.22);color:var(--dim)}
+  .meta{margin-top:30px;font-size:10px;letter-spacing:.3em;color:rgba(190,215,255,.38)}
+  section{padding:92px 0;border-top:1px solid rgba(150,190,255,.09)}
+  h2{font-size:12px;letter-spacing:.42em;color:var(--cyan);text-transform:uppercase;margin:0 0 34px;font-weight:500}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:26px}
+  .card{border:1px solid rgba(150,190,255,.12);padding:26px;background:rgba(8,12,26,.42);backdrop-filter:blur(4px)}
+  .card h3{margin:0 0 10px;font-size:14px;letter-spacing:.16em;font-weight:600;color:#dff6ff}
+  .card p{margin:0;font-size:12.5px;line-height:1.85;color:var(--dim);letter-spacing:.03em}
+  .keys{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px 30px}
+  .keys div{font-size:11.5px;letter-spacing:.14em;color:var(--dim)}
+  .keys b{color:var(--cyan);font-weight:500;margin-right:14px;display:inline-block;min-width:62px}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  td{padding:11px 8px;border-bottom:1px solid rgba(150,190,255,.08);color:var(--dim);letter-spacing:.04em}
+  td:first-child{color:#dff6ff;white-space:nowrap}
+  footer{padding:46px 0 60px;border-top:1px solid rgba(150,190,255,.09);display:flex;justify-content:space-between;
+    flex-wrap:wrap;gap:14px;font-size:10.5px;letter-spacing:.26em;color:rgba(190,215,255,.32)}
+  @media(max-width:640px){nav a{margin-left:16px}h1{letter-spacing:.14em}}
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<div id="veil"></div>
+<div id="scan"></div>
+
+<div class="wrap">
+  <header>
+    <div class="mark">MIDNIGHT&nbsp;RUN</div>
+    <nav><a href="#game">Game</a><a href="#features">Tech</a><a href="#controls">Controls</a><a href="https://github.com/bigknoxy/midnight-run" rel="noopener">Source</a></nav>
+  </header>
+
+  <div class="hero">
+    <h1>MIDNIGHT <b>RUN</b></h1>
+    <div class="rule"></div>
+    <div class="tag">Neo-Tokyo Expressway · 03:00 · endless</div>
+    <div class="cta">
+      <a class="btn" href="game.html">Play now</a>
+      <a class="btn ghost" href="#features">How it works</a>
+    </div>
+    <div class="meta">native webgl · one html file · no engine, no assets, no dependencies</div>
+  </div>
+
+  <section id="features">
+    <h2>Under the hood</h2>
+    <div class="grid">
+      <div class="card"><h3>Hand-written renderer</h3><p>Eight GLSL programs written from scratch: a wet-asphalt
+        shader with distance-faded detail, a procedural building-window shader, a ray-based night sky and
+        additive glow quads for every pool of light on the tarmac.</p></div>
+      <div class="card"><h3>Real post processing</h3><p>Bright-pass into a separable blur bloom, then a
+        composite pass with vignette, chromatic aberration, radial motion blur, speed streaks, film grain
+        and an ACES-style tonemap.</p></div>
+      <div class="card"><h3>A city that builds itself</h3><p>An endless curving highway with analytic
+        elevation, chunk-streamed skyscrapers, segmented neon signage, streetlights, overhead gantries
+        and tunnels — with traffic that thickens the further you get.</p></div>
+      <div class="card"><h3>Physics you can feel</h3><p>Grip-based drift with real slip angle, body lean,
+        tyre smoke and a six-speed gearbox. Nitro narrows the field of view and lights the exhausts.</p></div>
+      <div class="card"><h3>Everything synthesised</h3><p>Engine, gear changes, tyre squeal, wind, impacts and
+        an ambient synthwave score — all generated live with the Web Audio API. No audio files.</p></div>
+      <div class="card"><h3>One file, offline</h3><p>The whole game is a single HTML document. Save it, open
+        it from a local disk, put it on a USB stick. It needs nothing from the network.</p></div>
+    </div>
+  </section>
+
+  <section id="controls">
+    <h2>Controls</h2>
+    <div class="keys">
+      <div><b>W / ↑</b>Throttle</div>
+      <div><b>S / ↓</b>Brake</div>
+      <div><b>A D / ← →</b>Steer</div>
+      <div><b>SPACE</b>Nitrous</div>
+      <div><b>C</b>Camera</div>
+      <div><b>P</b>Pause</div>
+      <div><b>M</b>Mute</div>
+      <div><b>R</b>Restart</div>
+    </div>
+  </section>
+
+  <section id="game">
+    <h2>Under the bonnet</h2>
+    <table>
+      <tr><td>Renderer</td><td>Native WebGL 1 — no third-party engine or library</td></tr>
+      <tr><td>Geometry</td><td>100% procedural: lofted car body, buildings, gantries, tunnels</td></tr>
+      <tr><td>Audio</td><td>Web Audio synthesis — oscillators, filters and noise</td></tr>
+      <tr><td>Input</td><td>Keyboard, arrow keys and on-screen touch pads for mobile</td></tr>
+      <tr><td>Dependencies</td><td>None. Runs offline from a single file</td></tr>
+      <tr><td>Diagnostics</td><td>Append <code>?debug=1</code> for a live renderer overlay</td></tr>
+    </table>
+  </section>
+
+  <footer>
+    <span>MIDNIGHT RUN — NEO-TOKYO EXPRESSWAY</span>
+    <span>BUILT WITH RAW WEBGL · 2026</span>
+  </footer>
+</div>
+
+<script>
+(function(){
+  const cv=document.getElementById('bg'),ctx=cv.getContext('2d');
+  let W=0,H=0,dpr=1,stars=[],t=0;
+  function resize(){
+    dpr=Math.min(window.devicePixelRatio||1,2);
+    W=cv.width=Math.floor(innerWidth*dpr);H=cv.height=Math.floor(innerHeight*dpr);
+    cv.style.width=innerWidth+'px';cv.style.height=innerHeight+'px';
+    stars=[];
+    for(let i=0;i<150;i++)stars.push({x:Math.random()*W,y:Math.random()*H*0.55,z:Math.random(),s:Math.random()*1.6+0.4});
+  }
+  resize();addEventListener('resize',resize);
+  function frame(){
+    t+=1/60;
+    // sky
+    const g=ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0,'#03040c');g.addColorStop(0.42,'#0a0718');g.addColorStop(0.58,'#1c0a24');g.addColorStop(1,'#05060e');
+    ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+    // stars
+    for(const s of stars){ctx.fillStyle='rgba(200,225,255,'+(0.25+0.45*Math.sin(t*1.5+s.z*9))*0.7+')';ctx.fillRect(s.x,s.y,s.s*dpr,s.s*dpr);}
+    // moon
+    const mx=W*0.74,my=H*0.17;
+    let mg=ctx.createRadialGradient(mx,my,0,mx,my,90*dpr);
+    mg.addColorStop(0,'rgba(210,225,255,.85)');mg.addColorStop(.12,'rgba(150,180,255,.30)');mg.addColorStop(1,'rgba(120,150,255,0)');
+    ctx.fillStyle=mg;ctx.beginPath();ctx.arc(mx,my,90*dpr,0,7);ctx.fill();
+    // perspective road
+    const hz=H*0.56;
+    ctx.save();
+    ctx.beginPath();ctx.moveTo(-W,hz);ctx.lineTo(W,hz);ctx.lineTo(W*2.6,H);ctx.lineTo(-W*1.6,H);ctx.closePath();
+    const rg=ctx.createLinearGradient(0,hz,0,H);rg.addColorStop(0,'#141a30');rg.addColorStop(1,'#080b16');
+    ctx.fillStyle=rg;ctx.fill();
+    ctx.clip();
+    // lane lines converging to the horizon
+    for(let i=-6;i<=6;i++){
+      if(i%2)continue;
+      ctx.strokeStyle='rgba(150,200,255,'+(0.30+0.16*Math.sin(t*3+i))+')';
+      ctx.lineWidth=1.6*dpr;
+      ctx.beginPath();ctx.moveTo(W/2+i*W*0.055,hz);ctx.lineTo(W/2+i*W*1.1,H);ctx.stroke();
+    }
+    // scrolling transverse markers
+    for(let k=0;k<26;k++){
+      const p=((k/26)+t*0.13)%1;
+      const z=Math.pow(p,2.4);
+      const y=hz+(H-hz)*z;
+      const w=W*(0.04+z*1.5);
+      ctx.fillStyle='rgba(95,240,255,'+(0.05+z*0.20)+')';
+      ctx.fillRect(W/2-w/2,y-dpr*z*2,w,Math.max(1,dpr*z*2.4));
+    }
+    ctx.restore();
+    // horizon glow
+    const hg=ctx.createLinearGradient(0,hz-H*0.13,0,hz+H*0.05);
+    hg.addColorStop(0,'rgba(255,61,139,0)');hg.addColorStop(.55,'rgba(255,61,139,.26)');hg.addColorStop(1,'rgba(95,240,255,.10)');
+    ctx.fillStyle=hg;ctx.fillRect(0,hz-H*0.13,W,H*0.18);
+    // silhouette skyline
+    ctx.fillStyle='#04060d';
+    let x=0;let seed=1337;
+    const rnd=()=>{seed=(seed*16807)%2147483647;return seed/2147483647;};
+    for(let i=0;i<34;i++){
+      const bw=(W/34)*(0.7+rnd()*0.8), bh=H*(0.05+rnd()*0.17);
+      ctx.fillRect(x,hz-bh,bw+1,bh);
+      if(rnd()<0.35){ctx.fillStyle='rgba(95,240,255,.35)';ctx.fillRect(x+bw*0.3,hz-bh-H*0.02,2*dpr,H*0.02);ctx.fillStyle='#04060d';}
+      x+=bw;
+    }
+    requestAnimationFrame(frame);
+  }
+  frame();
+})();
+</script>
+</body>
+</html>
