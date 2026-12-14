@@ -7,3 +7,7 @@ with the standalone game file attached.
 ## Unreleased
 
 - _nothing yet — the next release is cut automatically on the next green build_
+
+## 1.0.1
+
+- Automated version bump after the v1.0.0 release.
