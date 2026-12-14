@@ -30,47 +30,62 @@ jobs:
       - name: Headless render + gameplay smoke test
         run: node test/smoke.mjs "file://$PWD/index.html"
 
-  deploy:
-    name: Deploy to Pages & release
+  build:
+    name: Build site
     needs: validate
     if: >-
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'push'
+      github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
-      pull-requests: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - uses: actions/configure-pages@v5
 
       - name: Assemble site
         run: |
-          mkdir -p site
+          mkdir -p site/docs
           cp landing.html site/index.html
           cp index.html   site/game.html
-          cp README.md site/README.md
+          cp index.html   site/midnight-run.html
+          cp README.md    site/README.md
           cp CHANGELOG.md site/CHANGELOG.md
-          mkdir -p site/docs
           cp docs/screenshot.jpg site/docs/screenshot.jpg
-          cp index.html site/midnight-run.html
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
+  deploy:
+    name: Deploy to Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  release:
+    name: Tag, release and bump version
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Tag, release and bump version
         env:
@@ -103,7 +118,7 @@ jobs:
           print(f"{int(m.group(1))}.{int(m.group(2))}.{int(m.group(3))+1}" if m else "1.0.1")
           PY
           )"
-          git checkout -B chore/bump-version-${NEXT}
+          git checkout -B "chore/bump-version-${NEXT}"
           echo "${NEXT}" > VERSION
           {
             echo
