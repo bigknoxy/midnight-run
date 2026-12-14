@@ -22,7 +22,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Static validation (parses, self-contained, required hooks)
         run: python3 tools/validate.py index.html

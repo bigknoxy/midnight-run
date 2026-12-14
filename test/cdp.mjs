@@ -7,6 +7,10 @@ const shot = process.argv[3] || '/tmp/shot.png';
 const waitMs = parseInt(process.argv[4] || '4000');
 const script = process.argv[5] || null;
 
+if (typeof WebSocket === 'undefined') {
+  console.error('This harness needs a Node build with a global WebSocket (Node >= 22.4).');
+  process.exit(1);
+}
 const chrome = spawn('google-chrome', [
   '--headless=new', '--disable-gpu-sandbox', '--no-sandbox',
   '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader',
