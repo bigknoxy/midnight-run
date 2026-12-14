@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Static validation (parses, self-contained, required hooks)
+        run: python3 tools/validate.py index.html
+
+      - name: Headless render + gameplay smoke test
+        run: node test/smoke.mjs "file://$PWD/index.html"
+
+  deploy:
+    name: Deploy to Pages & release
+    needs: validate
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' &&
+      !contains(github.event.head_commit.message, 'chore: bump version')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/configure-pages@v5
+
+      - name: Assemble site
+        run: |
+          mkdir -p site
+          cp landing.html site/index.html
+          cp index.html   site/game.html
+          cp docs/screenshot.png site/screenshot.png 2>/dev/null || true
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Tag, release and bump version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION | tr -d '[:space:]')"
+          TAG="v${VERSION}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "release ${TAG} already exists - nothing to do"
+            exit 0
+          fi
+
+          git tag -a "${TAG}" -m "MIDNIGHT RUN ${TAG}"
+          git push origin "${TAG}"
+
+          {
+            echo
+            echo "## ${TAG}"
+            echo
+            echo "- Automated release of MIDNIGHT RUN."
+            echo "- Single-file WebGL build: \`index.html\` (attached) - open it offline to play."
+          } >> CHANGELOG.md
+
+          gh release create "${TAG}" \
+            --title "MIDNIGHT RUN ${TAG}" \
+            --notes "Automated release. Attach \`index.html\` and open it in any WebGL browser - no server, no network, no dependencies." \
+            index.html
+
+          NEXT="$(python3 - <<'PY'
+          import re, pathlib
+          v = pathlib.Path('VERSION').read_text().strip()
+          m = re.match(r'^(\d+)\.(\d+)\.(\d+)$', v)
+          print(f"{int(m.group(1))}.{int(m.group(2))}.{int(m.group(3))+1}" if m else "1.0.1")
+          PY
+          )"
+          echo "${NEXT}" > VERSION
+          git add VERSION CHANGELOG.md
+          git commit -m "chore: bump version to ${NEXT}"
+          git push origin HEAD:main
+          echo "released ${TAG}, next version ${NEXT}"

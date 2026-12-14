@@ -81,7 +81,7 @@ async function main() {
   await sleep(waitMs);
   if (script) {
     const r = await send('Runtime.evaluate', { expression: script, returnByValue: true, awaitPromise: true });
-    console.log('EVAL:', JSON.stringify(r.result && r.result.result ? r.result.result.value : r.result, null, 1));
+    console.log('EVAL: ' + JSON.stringify(r.result && r.result.result ? r.result.result.value : r.result));
   }
   await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: Math.round((+process.env.W||1280)/2), y: Math.round((+process.env.H||720)*0.56), button: 'left', clickCount: 1 });
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: Math.round((+process.env.W||1280)/2), y: Math.round((+process.env.H||720)*0.56), button: 'left', clickCount: 1 });
