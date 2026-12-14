@@ -1,0 +1,7 @@
+# ephemeral cloudflared tunnel URL for this deployment
+TUNNEL_URL.txt
+
+# local scratch
+*.log
+.DS_Store
+node_modules/
