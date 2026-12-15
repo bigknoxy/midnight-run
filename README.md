@@ -41,7 +41,18 @@
 
 | Rendering | World | Feel | Sound |
 |---|---|---|---|
-| Eight hand-written GLSL programs. Wet-asphalt shader with distance-faded detail, procedural building windows, ray-based night sky, additive glow quads for every pool of light. | An endless curving highway with analytic elevation. Chunk-streamed skyscrapers, segmented neon signage, streetlights, overhead gantries and tunnels. | Grip-based drift with true slip angle, body lean, tyre smoke, a six-speed gearbox and nitrous that kicks the camera out. | Engine, gear changes, tyre squeal, wind, impacts and an ambient synthwave score — all generated live by the Web Audio API. |
+| Eight hand-written GLSL programs. Wet-asphalt shader with distance-faded detail, procedural building windows, ray-based night sky, additive glow quads for every pool of light. | An endless curving highway with analytic elevation. Chunk-streamed skyscrapers, segmented neon signage, streetlights, overhead gantries and tunnels — plus **four cities** you unlock by travelling. | Grip-based drift with true slip angle, body lean, tyre smoke, a six-speed gearbox and nitrous that kicks the camera out. | Engine, gear changes, tyre squeal, wind, impacts and an ambient synthwave score — all generated live by the Web Audio API. |
+
+### Progress, unlocks and the leaderboard
+
+| | |
+|---|---|
+| **Pause** | The `II` button in the HUD (or `P`) freezes the run, suspends the audio and opens a panel with Resume, Settings, Scores, Restart and Menu. On a phone the same panel is a single tap away. |
+| **Settings** | Speed units (**km/h ↔ mph**), callsign, audio and bloom. Everything is written to `localStorage` under `mr.save.v2` and survives a reload. |
+| **Car skins** | Five liveries — Midnight Noir, Vapor Wave, Ember, Ghost Pearl and Toxic — unlocked at 0 / 2.5k / 7k / 16k / 32k metres. The car mesh is rebuilt with the new paint and light colours. |
+| **Cities** | Four cities — Neo-Tokyo, Kowloon Deep, Shibuya Rain and Offshore Mile — unlocked at 0 / 5k / 12k / 25k metres. Each repaints the neon palette, fog, streetlights, skyline and sky glow. |
+| **Scores** | Every run is recorded locally; your best twelve are kept. |
+| **Global leaderboard** | The board is served by `serve.py` from the **archon** durable state store (revisioned and audited) and mirrored into `leaderboard.json`, which is what the static site serves. Your best run can be submitted to it from the Scores panel. |
 
 </div>
 
@@ -124,14 +135,32 @@ when both are green.
 ```
 index.html          the entire game — this is the artefact that ships
 landing.html        the landing page deployed at /
-serve.py            tiny no-cache static server for local use
+serve.py            no-cache static server + the leaderboard API
+leaderboard.json    the mirrored global board (static hosts read this)
 tools/validate.py   static validation used by CI
-test/cdp.mjs        headless-Chrome DevTools-Protocol harness
-test/smoke.mjs      CI smoke test (boots, drives, asserts)
+test/harness.mjs    reusable headless-Chrome (DevTools Protocol) harness
+test/suite.mjs      behavioural test suite — drives the real game
+test/run.mjs        the runner: static checks + browser suite (+ --api)
+test/api-suite.mjs  leaderboard service tests
+test/smoke.mjs      quick CI smoke test
+test/cdp.mjs        interactive harness CLI (screenshots, probes)
 docs/screenshot.jpg documentation art
 VERSION             semver, bumped automatically by CI
 .github/workflows/  CI + Pages deploy + automatic release
 ```
+
+### The test suite
+
+```bash
+node test/run.mjs          # static validation + 18 browser tests
+node test/run.mjs --api    # also exercises the leaderboard service
+```
+
+The browser tests drive the real game in headless Chrome: they hold the throttle,
+steer into the barriers, fire the nitrous, crash into traffic, open the panels with
+**real pointer events** (not synthetic `.click()`, which would hide `pointer-events`
+bugs), type into the callsign field, feed the leaderboard malformed data and take
+the storage away entirely to prove the game still boots.
 
 ## Release flow
 
