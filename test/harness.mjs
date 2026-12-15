@@ -27,7 +27,7 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
     `--window-size=${width},${height}`,
     `--user-data-dir=${profile}`,
     'about:blank'
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
 
   let stderr = '';
   chrome.stderr.on('data', d => { stderr += d; });
@@ -102,9 +102,12 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
     async goto(url, waitMs = 3000) {
       // bust the cache so every navigation is a genuinely fresh document
       const sep = url.indexOf('?') >= 0 ? '&' : '?';
+      // mark the current document so we can tell the new one apart
+      await api.evaluate('window.__stale=1').catch(() => {});
       await send('Page.navigate', { url: url + sep + 'r=' + Date.now() });
-      try { await api.waitFor('document.readyState==="complete" && typeof window.G!=="undefined"', 20000); }
-      catch (e) { /* keep going: the test will report the real problem */ }
+      try {
+        await api.waitFor('!window.__stale && document.readyState==="complete" && typeof window.G!=="undefined"', 25000);
+      } catch (e) { /* keep going: the test will report the real problem */ }
       await sleep(waitMs);
     },
     async evaluate(expression) {
@@ -146,7 +149,9 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
     },
     async close() {
       try { ws.close(); } catch (e) { /* ignore */ }
-      chrome.kill('SIGKILL');
+      // kill the whole process group: chrome leaves renderer/GPU children behind
+      try { process.kill(-chrome.pid, 'SIGKILL'); } catch (e) { try { chrome.kill('SIGKILL'); } catch (e2) { /* ignore */ } }
+      await sleep(150);
       try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) { /* ignore */ }
     }
   };

@@ -42,12 +42,8 @@ _board = None            # {'entries': [...], 'revision': n, 'updated': ms}
 _persist_lock = threading.Lock()
 
 
-def load_board(force=False):
-    """Return (entries, revision, updated_ms). Cached: the archon CLI costs ~6s."""
-    global _board
-    with _lock:
-        if _board is not None and not force:
-            return _board['entries'], _board['revision'], _board['updated']
+def _read_store():
+    """Read the board straight from the archon store (no cache involved)."""
     r = _archon('get', DOC)
     entries, revision, updated = [], 0, 0
     if r.returncode == 0:
@@ -59,15 +55,34 @@ def load_board(force=False):
             updated = value.get('updated', 0)
         except json.JSONDecodeError:
             pass
-    with _lock:
-        _board = {'entries': entries, 'revision': revision, 'updated': updated}
     return entries, revision, updated
+
+
+def load_board(force=False):
+    """Return (entries, revision, updated_ms). Cached: the archon CLI costs ~6s.
+
+    A forced refresh only picks up a newer revision - it never replaces the
+    in-memory entries with an older snapshot, so a background write cannot
+    roll the board back.
+    """
+    global _board
+    with _lock:
+        if _board is not None and not force:
+            return _board['entries'], _board['revision'], _board['updated']
+    entries, revision, updated = _read_store()
+    with _lock:
+        if _board is None:
+            _board = {'entries': entries, 'revision': revision, 'updated': updated}
+        else:
+            _board['revision'] = revision
+    return _board['entries'], _board['revision'], _board['updated']
 
 
 def add_entry(entry):
     """Insert a score into the in-memory board and return (entries, updated)."""
     global _board
     now = int(time.time() * 1000)
+    load_board()          # make sure the cache holds the stored board first
     with _lock:
         entries = list(_board['entries']) if _board else []
         entries = [e for e in entries
@@ -85,12 +100,12 @@ def save_board(entries):
     """Write the board to the archon store (slow - call from a worker thread)."""
     with _persist_lock:
         for _attempt in range(3):
-            _e, rev, _u = load_board(force=True)
+            _e, rev, _u = _read_store()
             payload = {'entries': entries[:MAX_ENTRIES], 'updated': int(time.time() * 1000)}
             r = _archon('put', DOC, '--if-revision', str(rev), stdin=json.dumps(payload))
             if r.returncode == 0:
                 with _lock:
-                    if _board:
+                    if _board is not None:
                         _board['revision'] = rev + 1
                         _board['updated'] = payload['updated']
                 return True
@@ -110,6 +125,8 @@ def tunnel_endpoint():
 
 def write_mirror(entries, updated):
     """Mirror the board into the repository so static hosts can serve it."""
+    if DOC != 'leaderboard':
+        return                      # never publish a test document
     doc = {'endpoint': tunnel_endpoint(), 'updated': updated, 'entries': entries[:MAX_ENTRIES]}
     p = ROOT / 'leaderboard.json'
     p.write_text(json.dumps(doc, indent=2) + '\n')
@@ -175,7 +192,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # ---- routes ----
     def do_OPTIONS(self):
-        self._json({}, 204)
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Max-Age', '600')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path

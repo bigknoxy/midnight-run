@@ -11,6 +11,7 @@ import { launch } from './harness.mjs';
 import { suite } from './suite.mjs';
 
 const ROOT = process.cwd().endsWith('/test') ? process.cwd().replace(/\/test$/, '') : process.cwd();
+const GAME_URL = 'file://' + ROOT + '/index.html';
 let failures = 0, passes = 0;
 const t0 = Date.now();
 
@@ -32,8 +33,13 @@ head('Browser suite');
   const page = await launch({ width: 1024, height: 576 });
   try {
     for (const t of suite) {
-      try { await t.run(page); ok(t.name); }
-      catch (e) { bad(t.name, e); }
+      try {
+        // isolate: wipe storage and reload so no test can lean on another
+        try { await page.evaluate('localStorage.clear()'); } catch (e) { /* ignore */ }
+        await page.goto(GAME_URL, 900);
+        await t.run(page);
+        ok(t.name);
+      } catch (e) { bad(t.name, e); }
     }
   } finally { await page.close(); }
 }

@@ -62,6 +62,17 @@ export const apiSuite = [
     }
   },
   {
+    name: 'answers a CORS preflight without a body',
+    async run() {
+      const r = await fetch(BASE + '/api/leaderboard', { method: 'OPTIONS' });
+      eq(r.status, 204, 'preflight status');
+      eq(r.headers.get('access-control-allow-origin'), '*', 'preflight origin');
+      assert((r.headers.get('access-control-allow-methods') || '').includes('POST'), 'POST not allowed');
+      const body = await r.text();
+      eq(body, '', 'a 204 must not carry a body');
+    }
+  },
+  {
     name: 'the score survives a service restart (archon backed)',
     async run(ctx) {
       const before = await (await fetch(BASE + '/leaderboard.json')).json();

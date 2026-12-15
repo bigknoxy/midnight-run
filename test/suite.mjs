@@ -35,18 +35,25 @@ export const suite = [
   {
     name: 'renders a non-blank, lit frame',
     async run(p) {
+      // the animation loop is throttled in headless: draw a frame explicitly
+      await p.evaluate('render(1/60)');
       const png = await p.evaluate('window.__png()');
       assert(typeof png === 'string' && png.length > 30000, 'canvas capture too small: ' + (png || '').length);
       const stats = await p.evaluate(`(function(){
+        // the drawing buffer can be cleared by the compositor between frames:
+        // draw again immediately before sampling
+        render(1/60);
         const c=document.getElementById('gl');
         const gl2=c.getContext('webgl');
+        const W=c.width,H=c.height;
         const px=new Uint8Array(4*64);
+        // sample the middle of the frame: the corners are heavily vignetted
         gl2.bindFramebuffer(gl2.FRAMEBUFFER,null);
-        gl2.readPixels(20,20,8,8,gl2.RGBA,gl2.UNSIGNED_BYTE,px);
-        let lit=0; for(let i=0;i<64;i++) if(px[i*4]+px[i*4+1]+px[i*4+2]>18) lit++;
-        return {lit:lit};
+        gl2.readPixels(Math.floor(W/2)-4,Math.floor(H/2)-4,8,8,gl2.RGBA,gl2.UNSIGNED_BYTE,px);
+        let lit=0,sum=0; for(let i=0;i<64;i++){const l=px[i*4]+px[i*4+1]+px[i*4+2]; sum+=l; if(l>24) lit++;}
+        return {lit:lit,mean:sum/64};
       })()`);
-      assert(stats.lit > 4, 'frame looks black (' + stats.lit + '/64 lit samples)');
+      assert(stats.lit > 16, 'frame looks black (' + stats.lit + '/64 lit samples, mean ' + stats.mean.toFixed(1) + ')');
     }
   },
   {
@@ -67,6 +74,7 @@ export const suite = [
     name: 'steers, drifts and respects the barriers',
     async run(p) {
       const r = await p.evaluate(`(function(){
+        window.__start();
         window.__key('KeyD',true);
         for(let i=0;i<120;i++) update(1/60);
         const right=G.car.lat;
@@ -85,6 +93,7 @@ export const suite = [
     name: 'nitrous consumes the meter and adds speed',
     async run(p) {
       const r = await p.evaluate(`(function(){
+        window.__start();
         window.__key('KeyW',true); for(let i=0;i<120;i++) update(1/60);
         const before={b:G.car.boost,s:G.car.speed};
         window.__key('Space',true);
@@ -102,6 +111,7 @@ export const suite = [
     name: 'collides with traffic and shows the crash screen',
     async run(p) {
       const r = await p.evaluate(`(function(){
+        window.__start();
         window.__key('KeyW',false);
         for(let i=0;i<60;i++) update(1/60);
         G.traffic.length=0;
@@ -195,12 +205,15 @@ export const suite = [
     async run(p) {
       await p.evaluate(`(function(){
         window.__start();
-        document.getElementById('btnPause').click();
-        document.querySelector('[data-act="settings"]').click();
-        const nm=document.getElementById('optName');
-        nm.value='NIGHTRUNNER';
-        nm.dispatchEvent(new Event('change'));
-        SAVE.totals.dist=12345; persist();
+        window.__key('KeyW',true);
+        for(let i=0;i<120;i++) update(1/60);
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);                       // crash -> the run is recorded
+        window.__key('KeyW',false);
+        SAVE.name='NIGHTRUNNER';
+        SAVE.totals.dist=12345;
+        persist();
       })()`);
       await p.goto(GAME, 2500);
       const r = await p.evaluate(`(function(){
@@ -339,7 +352,9 @@ export const suite = [
           const okPersist=persist();
           const okLoad=!!loadSave();
           window.__start();
+          window.__key('KeyW',true);
           for(let i=0;i<60;i++) update(1/60);
+          window.__key('KeyW',false);
           return {threw:threw,okPersist:okPersist,okLoad:okLoad,state:G.state,dist:G.dist};
         }catch(e){threw=String(e&&e.message||e);}
         finally{ try{Object.defineProperty(window,'localStorage',{configurable:true,value:real});}catch(e){} }
@@ -348,6 +363,112 @@ export const suite = [
       assert(!r.threw, 'the game crashed without localStorage: ' + r.threw);
       assert(r.state === 'play', 'the game did not start without localStorage');
       assert(r.dist > 0, 'the game did not run without localStorage');
+    }
+  },
+  {
+    name: 'pausing suspends the audio and resuming cannot burst the sequencer',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        for(let i=0;i<60;i++) update(1/60);
+        const ready=audio.ready;
+        document.getElementById('btnPause').click();
+        const paused=G.paused, ctxState=audio.ctx?audio.ctx.state:'none';
+        // pretend we were paused for a long time
+        if(audio.nextNote)audio.nextNote-=120;
+        const stale=audio.nextNote;
+        document.querySelector('[data-act="resume"]').click();
+        let rebased=0, drift=999;
+        if(audio.ready&&audio.nextNote){
+          musicTick();
+          // the sequencer must be re-based onto the clock, not replay the backlog
+          drift=Math.abs(audio.nextNote-audio.ctx.currentTime);
+          rebased=drift<1.0?1:0;
+        }
+        return {ready:ready,paused:paused,ctxState:ctxState,rebased:rebased,drift:drift,resumed:!G.paused,stale:stale};
+      })()`);
+      assert(r.ready, 'audio was not initialised');
+      assert(r.paused, 'the game did not pause');
+      assert(r.resumed, 'the game did not resume');
+      assert(r.rebased === 1, 'the sequencer did not re-base after a long pause (drift ' + r.drift + 's)');
+    }
+  },
+  {
+    name: 'resetting the save clears everything, including the menu readout',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start(); window.__key('KeyW',true);
+        for(let i=0;i<240;i++) update(1/60);
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const before={scores:SAVE.scores.length,best:SAVE.best.dist,tag:document.getElementById('best').textContent};
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="settings"]').click();
+        document.querySelector('[data-act="reset"]').click();   // first click arms it
+        const armed=document.getElementById('panelCard').textContent.indexOf('RESET')>=0;
+        document.querySelector('[data-act="reset"]').click();   // second click wipes
+        const after={scores:SAVE.scores.length,best:SAVE.best.dist,tag:document.getElementById('best').textContent,
+                     totals:SAVE.totals.dist, stored:JSON.parse(localStorage.getItem('mr.save.v2')||'{}')};
+        return {before:before,after:after,armed:armed};
+      })()`);
+      assert(r.before.scores > 0, 'no run was recorded to begin with');
+      assert(r.after.scores === 0, 'scores survived the reset');
+      assert(r.after.best === 0, 'the best distance survived the reset');
+      assert(r.after.totals === 0, 'the totals survived the reset');
+      assert(r.after.tag.indexOf('0 M') >= 0, 'the menu readout still shows the old best: ' + r.after.tag);
+    }
+  },
+  {
+    name: 'changing the city rebuilds the visible world',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        SAVE.totals.dist=40000; persist();
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="settings"]').click();
+        const beforeSigns=world.signs.length;
+        const beforeCity=SAVE.city;
+        const target=(beforeCity+1)%CITIES.length;
+        document.querySelectorAll('[data-act="city"]')[target].click();
+        return {beforeCity:beforeCity, city:SAVE.city, target:target,
+                signs:world.signs.length, fog:FOG_COL.slice(),
+                chunk:builtChunk, chunkZ:Math.floor(G.car.z/CHUNK)};
+      })()`);
+      assert(r.city === r.target, 'the city was not applied');
+      assert(r.chunk === r.chunkZ, 'the visible chunks were not rebuilt');
+    }
+  },
+  {
+    name: 'the HUD buttons never overlap the score readout',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
+          return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
+        function overlap(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
+        const pause=box('btnPause'), scores=box('btnScores'), topR=box('topR');
+        return {overlapPause:overlap(pause,topR),overlapScores:overlap(scores,topR),
+                pause:pause,topR:topR};
+      })()`);
+      assert(!r.overlapPause, 'the pause button overlaps the score readout');
+      assert(!r.overlapScores, 'the scores button overlaps the score readout');
+    }
+  },
+  {
+    name: 'hotkeys do not fire while a panel is open',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        document.getElementById('btnPause').click();
+        const cam0=G.camMode, muted0=SAVE.muted;
+        const ev=(code)=>window.dispatchEvent(new KeyboardEvent('keydown',{code:code,bubbles:true}));
+        ev('KeyC'); ev('KeyM'); ev('KeyR'); ev('Enter');
+        return {cam:G.camMode,cam0:cam0,muted:SAVE.muted,muted0:muted0,
+                panel:document.getElementById('panel').classList.contains('on'),state:G.state};
+      })()`);
+      assert(r.cam === r.cam0, 'the camera cycled while a panel was open');
+      assert(r.muted === r.muted0, 'the audio toggled while a panel was open');
+      assert(r.panel, 'the panel closed on a hotkey');
     }
   },
   {
