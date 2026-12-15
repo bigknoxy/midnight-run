@@ -1,14 +1,5 @@
 {
   "endpoint": "https://reasonably-returning-governmental-note.trycloudflare.com",
-  "updated": 1797293906367,
-  "entries": [
-    {
-      "name": "PILOT",
-      "score": 9999,
-      "dist": 8800,
-      "city": "",
-      "skin": "",
-      "ts": 1797293906367
-    }
-  ]
+  "updated": 1797297358062,
+  "entries": []
 }
