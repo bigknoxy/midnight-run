@@ -34,8 +34,9 @@ head('Browser suite');
   try {
     for (const t of suite) {
       try {
-        // isolate: wipe storage and reload so no test can lean on another
+        // isolate: wipe storage, logs and reload so no test can lean on another
         try { await page.evaluate('localStorage.clear()'); } catch (e) { /* ignore */ }
+        page.clearLogs();
         await page.goto(GAME_URL, 900);
         await t.run(page);
         ok(t.name);
@@ -44,10 +45,31 @@ head('Browser suite');
   } finally { await page.close(); }
 }
 
-// ---------- 3. optional: leaderboard service ----------
+// ---------- 3. phone-sized viewport ----------
+head('Phone viewport (412x689)');
+{
+  const { suite: mobileSuite } = await import('./suite.mjs');
+  const phone = await launch({ width: 412, height: 689, mobile: true });
+  try {
+    for (const t of mobileSuite) {
+      try {
+        try { await phone.evaluate('localStorage.clear()'); } catch (e) { /* ignore */ }
+        phone.clearLogs();
+        await phone.goto(GAME_URL, 900);
+        await t.run(phone);
+        ok(t.name);
+      } catch (e) { bad(t.name, e); }
+    }
+  } finally { await phone.close(); }
+}
+
+// ---------- 4. optional: leaderboard service ----------
 if (process.argv.includes('--api')) {
   head('Leaderboard service');
   const api = await import('./api-suite.mjs');
+  if (!api.available()) {
+    console.log('  \x1b[33mSKIP\x1b[0m leaderboard service (archon CLI not available here)');
+  } else {
   let svc = null;
   const restart = async () => {
     if (svc) svc.stop();
@@ -64,6 +86,7 @@ if (process.argv.includes('--api')) {
   finally {
     if (svc) svc.stop();
     api.cleanup();
+  }
   }
 }
 

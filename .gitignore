@@ -5,3 +5,4 @@ TUNNEL_URL.txt
 *.log
 .DS_Store
 node_modules/
+leaderboard.wal.jsonl

@@ -67,9 +67,14 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
       logs.push({ type: 'log:' + msg.params.entry.level, text: msg.params.entry.text });
     }
   };
-  const send = (method, params = {}) => new Promise(res => {
-    const mid = ++id; pending.set(mid, res);
-    ws.send(JSON.stringify({ id: mid, method, params }));
+  const send = (method, params = {}, timeoutMs = 45000) => new Promise((res, rej) => {
+    const mid = ++id;
+    const timer = setTimeout(() => {
+      if (pending.has(mid)) { pending.delete(mid); rej(new Error('CDP timeout: ' + method)); }
+    }, timeoutMs);
+    pending.set(mid, (msg) => { clearTimeout(timer); res(msg); });
+    try { ws.send(JSON.stringify({ id: mid, method, params })); }
+    catch (e) { clearTimeout(timer); pending.delete(mid); rej(e); }
   });
 
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
@@ -87,7 +92,8 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
 
   const api = {
     logs,
-    errors: () => logs.filter(l => l.type === 'exception' || l.type === 'error'),
+    clearLogs() { logs.length = 0; },
+    errors: () => logs.filter(l => l.type === 'exception' || l.type === 'error' || l.type === 'log:error'),
     async waitFor(expression, timeoutMs = 15000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
@@ -102,16 +108,18 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
     async goto(url, waitMs = 3000) {
       // bust the cache so every navigation is a genuinely fresh document
       const sep = url.indexOf('?') >= 0 ? '&' : '?';
+      const marker = 'r=' + Date.now();
       // mark the current document so we can tell the new one apart
       await api.evaluate('window.__stale=1').catch(() => {});
-      await send('Page.navigate', { url: url + sep + 'r=' + Date.now() });
-      try {
-        await api.waitFor('!window.__stale && document.readyState==="complete" && typeof window.G!=="undefined"', 25000);
-      } catch (e) { /* keep going: the test will report the real problem */ }
+      await send('Page.navigate', { url: url + sep + marker });
+      // wait until we are definitely on the NEW document, not the outgoing one
+      await api.waitFor(
+        '!window.__stale && location.href.indexOf(' + JSON.stringify(marker) + ') >= 0' +
+        ' && document.readyState === "complete" && window.__ready === true', 60000);
       await sleep(waitMs);
     },
     async evaluate(expression) {
-      const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, 30000);
       if (r.result && r.result.exceptionDetails) {
         const d = r.result.exceptionDetails;
         throw new Error('page exception: ' + ((d.exception && d.exception.description) || d.text));

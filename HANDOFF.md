@@ -1,0 +1,181 @@
+# MIDNIGHT RUN — Handoff
+
+Everything a fresh session needs to continue without missing a beat.
+Written at the end of a long session; the work is **mid-flight** (see §1).
+
+---
+
+## 0. The one-minute version
+
+* **What it is**: an endless 3D night racer in a **single self-contained `index.html`** — raw WebGL 1, procedural
+  geometry and shaders, Web Audio synthesis, zero dependencies, no network at runtime.
+* **Where it lives**: `/root/code/midnight-run` → GitHub `bigknoxy/midnight-run` (public, `main` protected).
+* **Live**: <https://bigknoxy.github.io/midnight-run/> (landing) and `…/game.html` (the game).
+  Also served locally on `:8090` and via a `cloudflared` quick tunnel.
+* **How it is verified**: `node test/run.mjs` drives the real game in headless Chrome; CI runs it and
+  **blocks the deploy if it fails**. `agy --model gemini-4-neon-high` is used as an independent reviewer.
+* **Right now**: the game, the CI, the Pages deploy, the releases, the versioning and the leaderboard
+  service all work. **Three test failures remain open** (§4) — none of them are known player-visible bugs.
+
+---
+
+## 1. Current state — what works, what does not
+
+### Working and verified
+| Area | State |
+|---|---|
+| Gameplay (throttle, brake, steer, drift, nitrous, collisions, near-miss chains, crash → restart) | working, covered by tests |
+| Renderer (wet asphalt, procedural building windows, night sky, additive light pools, bloom/vignette/CA/motion-blur post chain) | working; verified by reading back the scene framebuffer |
+| Pause button + panel, settings panel, leaderboard panel | working; panels take real pointer events |
+| km/h ↔ mph, callsign, audio/bloom toggles, persistence (`localStorage` key `mr.save.v2`) | working |
+| 5 car skins, 4 cities, unlocked by distance travelled | working |
+| Global leaderboard: `serve.py` API → **archon** durable state store → mirrored to `leaderboard.json` → served by Pages | working, with a write-ahead journal (`leaderboard.wal.jsonl`) so an acknowledged score survives a restart |
+| CI: static validation → 26 browser tests → build → Pages deploy → tag/release → auto version-bump PR | green on `main` |
+| Releases | v1.0.0 … v1.0.3, each with `index.html` attached |
+
+### Open (all in the test suite, not confirmed as player-visible)
+1. `resetting the save clears everything, including the menu readout` — fails with a null-element error.
+2. `accelerates, scores and records distance` — failed **once** in the last run and passed before: flaky under load.
+3. API suite: `a post before any read still keeps the stored board` / `the score survives a service restart` — were failing
+   because the journal was only merged when the store read *failed*. **Fixed since that run** (`_merge_wal()`), needs a re-run.
+
+---
+
+## 2. Repository layout
+
+```
+index.html            THE GAME — the entire artefact, ~2900 lines: CSS, HUD markup, GLSL, game code
+landing.html          landing page deployed at /
+serve.py              no-cache static server + leaderboard API (GET/POST /api/leaderboard)
+leaderboard.json      mirrored global board (static hosts read this)
+leaderboard.wal.jsonl write-ahead journal (git-ignored)
+tools/validate.py     static validation: parses, proves self-containment, checks runtime hooks
+test/harness.mjs      reusable headless-Chrome (DevTools Protocol) harness
+test/suite.mjs        behavioural suite — drives the real game
+test/mobile-suite.mjs phone-viewport suite (exported from suite.mjs as `mobileSuite`)
+test/api-suite.mjs    leaderboard service suite (needs the archon CLI)
+test/run.mjs          runner: static checks + browser suite + phone viewport (+ `--api`)
+test/smoke.mjs        quick smoke test
+test/cdp.mjs          interactive harness CLI (screenshots, probes)
+test/ascii.py         renders a PNG as ASCII (used to "see" frames without eyes)
+docs/screenshot.jpg   documentation art
+VERSION               semver, bumped automatically by CI
+.github/workflows/ci.yml   validate → build → deploy → release
+HANDOFF.md            this file
+```
+
+### Architecture of `index.html`
+* **Data model**: `SKINS` (5 liveries) and `CITIES` (4 palettes) drive car colour and world palette.
+  `SAVE` (localStorage `mr.save.v2`) holds units, callsign, skin, city, best, totals and the score table.
+  `loadSave()` deep-validates every field; corrupt data degrades to defaults instead of throwing.
+* **Rendering**: 8 GLSL programs — solid, building-windows, road, glow, sky, post, bright-pass, blur.
+  The road normal is **analytic** (computed from the curve equations, not interpolated) — do not regress that.
+  The ground light pools are **strips that follow the road surface**.
+* **Post chain**: scene FBO → bright pass → separable blur bloom → composite (vignette, chromatic
+  aberration, radial motion blur, speed streaks, grain, ACES-ish tonemap).
+* **Panel system**: one `#panel` container, `PANEL` state, delegated clicks, `setPaused()` suspends the
+  `AudioContext`, `syncBodyClass()` toggles `body.playing` (the touch pads only show while driving).
+
+---
+
+## 3. Tooling and how to use it
+
+### Run the tests
+```bash
+cd /root/code/midnight-run
+node test/run.mjs            # static validation + browser suite + phone viewport
+node test/run.mjs --api      # also the leaderboard service suite (skipped if archon is missing)
+```
+The suite takes **≈12–15 min** on this host (SwiftShader software rendering). It writes a page screenshot
+with `test/cdp.mjs` and can dump the canvas with `window.__png()`.
+
+### Use the `agy` reviewer (this is the requested workflow)
+```bash
+cd /root/code/midnight-run
+agy --model gemini-4-neon-high --dangerously-skip-permissions \
+    --add-dir /root/code/midnight-run --print="$(cat /tmp/review_prompt.txt)"
+```
+Ask for a **BLOCKER / MAJOR / MINOR** review with `file:line` evidence and a SHIP / DO NOT SHIP verdict.
+Two rounds have already been run this way; the findings in round 1 and round 2 are all fixed.
+Save the prompt to a file first so it can be re-run verbatim.
+
+### Deploy
+Push to `main` → CI validates → builds `site/` → deploys to Pages → tags a release → opens a
+version-bump PR. The release job skips commits whose message contains `chore: sync leaderboard`.
+
+### Local services
+```bash
+python3 serve.py                                   # :8090 static + leaderboard API
+nohup /usr/local/bin/cloudflared tunnel --url http://localhost:8090 > /tmp/cloudflared-mr.log 2>&1 &
+# the public URL goes into TUNNEL_URL.txt and is published inside leaderboard.json
+```
+
+---
+
+## 4. Known issues and how to reproduce them
+
+### The three open test failures
+```bash
+node test/run.mjs --api 2>&1 | grep -E "FAIL|passed,"
+```
+* `resetting the save …` → `TypeError: Cannot read properties of null (reading 'click')` at the
+  `document.getElementById('btnPause').click()` inside the test. It happens **only** in the suite, never
+  standalone — the same symptom the "save survives a reload" test had. Likely cause: the eval lands on
+  a document that is being replaced. The harness now waits for the new URL marker (`?r=…`) and an
+  explicit `window.__ready` flag. **If it still fails, make the test DOM-independent** (the save test was
+  rewritten that way and now passes).
+* `accelerates, scores …` → flaky under host load. Re-run; do not chase it unless it fails twice in a row.
+* API suite persistence → re-run; `_merge_wal()` was added after the last failing run.
+
+### Environment gotchas (this host is shared and busy)
+* **Load average is routinely 17–26** from other tenants (`lune-org` test runners). Page loads can take
+  30 s+. If the suite times out, check `uptime` and `ps aux --sort=-%cpu | head` before assuming a bug.
+* **Stale Chrome processes leak** and pile up (40+ seen once). Clean with
+  `ps aux | grep "[c]hrome" | awk '{print $2}' | xargs -r kill -9`. The harness now kills the whole
+  process group, but old runs can survive.
+* **The `archon` CLI takes ~6–8 s per call** and blocks on a SQLite lock when several processes use the
+  store. Hence: the service caches the board, persists in a background thread, and journals writes.
+* **The archon state store is project-scoped**: `archon state list` inside this repo shows documents for
+  `bigknoxy/midnight-run`. `archon state get leaderboard` is the live board.
+* `archon workflow list` currently errors on a bad tier binding in `/root/.archon/config.yaml`
+  (unrelated to this project) — `archon state …` still works.
+
+### Do not regress these
+* The road's **analytic normal** (not interpolated) — interpolated normals facet every 6 m and produce
+  transverse bands on bends.
+* The road ribbon's **mitred cross-sections** and the **triangle winding** (`q,q+1,q+3` / `q,q+3,q+2`).
+  Reversed winding = half the road culled = the "shadows moving with you".
+* `#panel { pointer-events: auto }` — `#ui` inherits `pointer-events: none`, so without it the modals
+  are dead to real users (programmatic `.click()` hides this — use CDP `Input.dispatchMouseEvent`).
+* The key handler must keep bailing out when `isTyping(e)` and when `PANEL` is open.
+* Every string interpolated into panel HTML must go through `esc()`.
+
+---
+
+## 5. Next steps (in priority order)
+
+1. **Green the suite.** Fix the `resetting the save` test (make it DOM-independent if it keeps failing),
+   re-run `--api` to confirm the journal fix, and confirm the flaky test is not a real regression.
+2. **Commit and deploy** the current tree (the WAL merge, the `window.__ready` flag, the file:// fetch
+   guard, the mobile layout offsets, the panel/hotkey fixes) — it is currently **uncommitted**.
+3. **Re-run the `agy` review** on the fixes; previous rounds found real bugs every time, so treat a new
+   round as mandatory before calling the feature work done.
+4. **Verify on a real phone**: open the live URL, check the pause button, the settings panel, the unit
+   toggle, a skin/city unlock and a leaderboard submission from a second device.
+5. Optional polish: the HUD "Best" readout still says metres only; the leaderboard has no country/device
+   label; the landing page does not yet mention the touch controls.
+
+---
+
+## 6. Facts worth keeping
+
+* GitHub: `bigknoxy/midnight-run`, default branch `main`, **protected**: pull requests required, admin
+  bypass **enabled** (and `bigknoxy` is the only collaborator/admin), force-pushes and deletions blocked,
+  linear history required, conversation resolution required.
+* `gh` is authenticated with the scopes `gist, read:org, repo, workflow`.
+* The repo description is set and the **homepage points at the Pages landing page**, so the GitHub URL
+  links to the site.
+* The leaderboard's write endpoint is published *inside* `leaderboard.json` (`endpoint` field), so the
+  static site always knows where to POST without a rebuild.
+* `serve.py` refuses to publish a test document: the mirror and the git commit are skipped unless
+  `LEADERBOARD_DOC` is `leaderboard`.

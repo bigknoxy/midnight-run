@@ -27,14 +27,25 @@ import threading
 ROOT = pathlib.Path(__file__).resolve().parent
 DOC = os.environ.get('LEADERBOARD_DOC', 'leaderboard')
 MAX_ENTRIES = 50
+WAL = ROOT / 'leaderboard.wal.jsonl'
 COMMIT_EVERY = 300.0     # seconds between leaderboard.json commits
 
 os.chdir(ROOT)
 
 
+ARCHON_TIMEOUT = float(os.environ.get('ARCHON_TIMEOUT', '25'))
+
+
 def _archon(*args, stdin=None):
-    return subprocess.run(['archon', 'state', *args], input=stdin, capture_output=True,
-                          text=True, cwd=str(ROOT))
+    """Run an archon state command. Never blocks forever: a locked or slow
+    store must not hang the HTTP request."""
+    try:
+        return subprocess.run(['archon', 'state', *args], input=stdin, capture_output=True,
+                              text=True, cwd=str(ROOT), timeout=ARCHON_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
+        return None
 
 
 _lock = threading.Lock()
@@ -43,19 +54,23 @@ _persist_lock = threading.Lock()
 
 
 def _read_store():
-    """Read the board straight from the archon store (no cache involved)."""
+    """Read the board straight from the archon store (no cache involved).
+
+    Returns (entries, revision, updated, ok). ok is False when the store could
+    not be read - the caller must never treat that as an empty board.
+    """
     r = _archon('get', DOC)
-    entries, revision, updated = [], 0, 0
-    if r.returncode == 0:
-        try:
-            j = json.loads(r.stdout)
-            value = j.get('value') or {}
-            entries = value.get('entries', [])
-            revision = j.get('revision', 0)
-            updated = value.get('updated', 0)
-        except json.JSONDecodeError:
-            pass
-    return entries, revision, updated
+    if r is None or r.returncode != 0:
+        return [], 0, 0, False
+    try:
+        j = json.loads(r.stdout)
+        value = j.get('value') or {}
+        entries = value.get('entries', [])
+        revision = j.get('revision', 0)
+        updated = value.get('updated', 0)
+    except json.JSONDecodeError:
+        return [], 0, 0, False
+    return entries, revision, updated, True
 
 
 def load_board(force=False):
@@ -69,13 +84,21 @@ def load_board(force=False):
     with _lock:
         if _board is not None and not force:
             return _board['entries'], _board['revision'], _board['updated']
-    entries, revision, updated = _read_store()
+    entries, revision, updated, ok = _read_store()
     with _lock:
         if _board is None:
-            _board = {'entries': entries, 'revision': revision, 'updated': updated}
-        else:
+            if not ok:
+                # the store was unreachable: fall back to the journal, never to an empty board
+                _board = {'entries': _read_wal(), 'revision': 0, 'updated': 0}
+            else:
+                _board = {'entries': entries, 'revision': revision, 'updated': updated}
+        elif ok:
             _board['revision'] = revision
-    return _board['entries'], _board['revision'], _board['updated']
+        # the journal always wins for anything the store has not confirmed yet
+        merged = _merge_wal(_board['entries'])
+        if merged:
+            _board['entries'] = merged
+        return _board['entries'], _board['revision'], _board['updated']
 
 
 def add_entry(entry):
@@ -100,17 +123,82 @@ def save_board(entries):
     """Write the board to the archon store (slow - call from a worker thread)."""
     with _persist_lock:
         for _attempt in range(3):
-            _e, rev, _u = _read_store()
+            _e, rev, _u, ok = _read_store()
+            if not ok:
+                time.sleep(0.5)
+                continue
             payload = {'entries': entries[:MAX_ENTRIES], 'updated': int(time.time() * 1000)}
             r = _archon('put', DOC, '--if-revision', str(rev), stdin=json.dumps(payload))
-            if r.returncode == 0:
+            if r is not None and r.returncode == 0:
                 with _lock:
                     if _board is not None:
                         _board['revision'] = rev + 1
                         _board['updated'] = payload['updated']
+                _trim_wal(payload['entries'])
                 return True
             time.sleep(0.3)
     return False
+
+
+def _read_wal():
+    """Entries journalled locally but not yet confirmed in the store."""
+    out = []
+    try:
+        for line in WAL.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+                if isinstance(e, dict) and 'name' in e:
+                    out.append(e)
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def _append_wal(entry):
+    try:
+        with WAL.open('a') as f:
+            f.write(json.dumps(entry) + '\n')
+    except OSError:
+        pass
+
+
+def _merge_wal(stored):
+    """Merge journalled entries into the board (they are not in the store yet)."""
+    have = {(e.get('name'), e.get('score'), e.get('ts')) for e in stored}
+    merged = list(stored)
+    for e in _read_wal():
+        key = (e.get('name'), e.get('score'), e.get('ts'))
+        if key not in have:
+            have.add(key)
+            merged.append(e)
+    merged.sort(key=lambda e: -e.get('score', 0))
+    return merged[:MAX_ENTRIES]
+
+
+def _trim_wal(stored):
+    """Drop journalled entries that are now safely in the store."""
+    try:
+        lines = WAL.read_text().splitlines()
+        keep = []
+        stored_keys = {(e.get('name'), e.get('score'), e.get('ts')) for e in stored}
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (e.get('name'), e.get('score'), e.get('ts')) not in stored_keys:
+                keep.append(line)
+        WAL.write_text('\n'.join(keep) + ('\n' if keep else ''))
+    except OSError:
+        pass
 
 
 def tunnel_endpoint():
@@ -129,33 +217,71 @@ def write_mirror(entries, updated):
         return                      # never publish a test document
     doc = {'endpoint': tunnel_endpoint(), 'updated': updated, 'entries': entries[:MAX_ENTRIES]}
     p = ROOT / 'leaderboard.json'
-    p.write_text(json.dumps(doc, indent=2) + '\n')
+    tmp = p.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(doc, indent=2) + '\n')
+    tmp.replace(p)      # atomic
 
 
 _last_commit = 0.0
+_pending = None          # entries that still have to reach the archon store
+
+
+def _persist_retry_worker():
+    """Retry a write that could not reach the store (locked, slow, ...)."""
+    global _pending
+    while True:
+        time.sleep(20)
+        with _lock:
+            pending = _pending
+        if pending is None:
+            continue
+        if save_board(pending):
+            with _lock:
+                if _pending is not None and _pending == pending:
+                    _pending = None
+
+
+def _start_retry_worker():
+    t = threading.Thread(target=_persist_retry_worker, daemon=True)
+    t.start()
 
 
 def _persist_worker(entries, updated):
-    """Push the board into the archon store, mirror it and publish it."""
-    save_board(entries)
-    write_mirror(entries, updated)
-    _commit_worker(entries, updated)
+    """Push the board into the archon store, mirror it and publish it.
+
+    Always persists the CURRENT board (never the snapshot it was handed) so
+    concurrent posts cannot overwrite each other.
+    """
+    global _pending
+    with _lock:
+        current = list(_board['entries']) if _board else list(entries)
+    if not save_board(current):
+        with _lock:
+            _pending = current
+    else:
+        with _lock:
+            _pending = None
+    write_mirror(current, updated)
+    _commit_worker(current, updated)
 
 
 def _commit_worker(entries, updated):
     """Push the mirrored board to the repository, at most every few minutes."""
     global _last_commit
+    if DOC != 'leaderboard':
+        return                      # never publish a test document
     now = time.time()
-    if now - _last_commit < COMMIT_EVERY:
-        return
-    _last_commit = now
+    with _lock:
+        if now - _last_commit < COMMIT_EVERY:
+            return
+        _last_commit = now
     try:
-        subprocess.run(['git', 'add', 'leaderboard.json'], cwd=str(ROOT), capture_output=True, timeout=20)
-        st = subprocess.run(['git', 'status', '--porcelain', 'leaderboard.json'],
+        subprocess.run(['git', 'add', '--', 'leaderboard.json'], cwd=str(ROOT), capture_output=True, timeout=20)
+        st = subprocess.run(['git', 'status', '--porcelain', '--', 'leaderboard.json'],
                             cwd=str(ROOT), capture_output=True, text=True, timeout=20)
         if not st.stdout.strip():
             return
-        subprocess.run(['git', 'commit', '-m', 'chore: sync leaderboard'],
+        subprocess.run(['git', 'commit', '-m', 'chore: sync leaderboard', '--', 'leaderboard.json'],
                        cwd=str(ROOT), capture_output=True, timeout=30)
         subprocess.run(['git', 'push', 'origin', 'HEAD:main'],
                        cwd=str(ROOT), capture_output=True, timeout=60)
@@ -187,7 +313,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def _board_doc(self):
-        entries, _rev, updated = load_board()
+        try:
+            entries, _rev, updated = load_board()
+        except Exception:
+            entries, updated = [], 0
         return {'endpoint': tunnel_endpoint(), 'updated': updated, 'entries': entries}
 
     # ---- routes ----
@@ -228,6 +357,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                  'skin': str(data.get('skin', ''))[:16],
                  'ts': int(time.time() * 1000)}
         entries, now = add_entry(entry)
+        _append_wal(entry)
         # the archon write and the git publish are slow: do them in the background
         threading.Thread(target=_persist_worker, args=(entries, now), daemon=True).start()
         return self._json({'ok': True, 'entries': entries, 'updated': now})
@@ -235,6 +365,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get('PORT', '8090'))
+    _start_retry_worker()
+    # replay anything the journal still holds (a restart may have interrupted a write)
+    pending = _read_wal()
+    if pending:
+        threading.Thread(target=_persist_worker, args=(pending, int(time.time() * 1000)), daemon=True).start()
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.ThreadingTCPServer(('0.0.0.0', port), Handler) as httpd:
         print(f'MIDNIGHT RUN serving {ROOT} on http://0.0.0.0:{port}', flush=True)

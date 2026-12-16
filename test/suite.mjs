@@ -472,6 +472,49 @@ export const suite = [
     }
   },
   {
+    name: 'persist reports success and failure honestly',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const okSave=persist();
+        let threw=null, blocked=false;
+        try{
+          const real=window.localStorage;
+          Object.defineProperty(window,'localStorage',{configurable:true,get(){throw new Error('denied');}});
+          blocked = (persist()===false);
+          Object.defineProperty(window,'localStorage',{configurable:true,value:real});
+        }catch(e){threw=String(e&&e.message||e);}
+        return {okSave:okSave,blocked:blocked,threw:threw};
+      })()`);
+      assert(!r.threw, 'persist threw: ' + r.threw);
+      assert(r.okSave === true, 'persist did not report success');
+      assert(r.blocked === true, 'persist did not report failure when storage is blocked');
+    }
+  },
+  {
+    name: 'a corrupt save file is recovered instead of bricking the game',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const cases=[{},{totals:{}},{scores:{}},{skin:'x'},{city:99},{units:'furlongs'},{best:'nope'},
+                     {scores:[null,{name:'ok',score:'x'},{name:'ok2',score:5}]}];
+        const out=[];
+        for(const c of cases){
+          localStorage.setItem('mr.save.v2',JSON.stringify(c));
+          let threw=null,ok=false;
+          try{ const s=loadSave(); ok=(s&&typeof s==='object'&&Number.isFinite(s.totals.dist)); }
+          catch(e){threw=String(e&&e.message||e);}
+          out.push({threw:threw,ok:ok});
+        }
+        localStorage.removeItem('mr.save.v2');
+        return JSON.stringify(out);
+      })()`);
+      const res = JSON.parse(r);
+      for (const c of res) {
+        assert(!c.threw, 'a corrupt save threw: ' + c.threw);
+        assert(c.ok, 'a corrupt save was not recovered');
+      }
+    }
+  },
+  {
     name: 'the touch pads drive the car',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -487,6 +530,45 @@ export const suite = [
       assert(r.down, 'throttle pad did not register');
       assert(r.speed > 20, 'throttle pad did not move the car');
       assert(r.up, 'throttle pad did not release');
+    }
+  }
+];
+
+/* Tests that only make sense in a phone-sized viewport. */
+export const mobileSuite = [
+  {
+    name: 'the phone HUD never overlaps the score readout',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
+          return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
+        function overlap(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
+        const dial=box('dial'), topR=box('topR'), meters=box('meters'), topL=box('topL');
+        return {dialTop:topR, overlapDial:overlap(dial,topR), overlapMeters:overlap(meters,topL),
+                vw:innerWidth, vh:innerHeight};
+      })()`);
+      assert(!r.overlapDial, 'the speedometer overlaps the score readout on a phone');
+      assert(!r.overlapMeters, 'the nitrous meter overlaps the distance readout on a phone');
+    }
+  },
+  {
+    name: 'the touch pads appear only while driving',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const pad=document.getElementById('touch');
+        const menuVisible=getComputedStyle(pad).display;
+        window.__start();
+        const playing=getComputedStyle(pad).display;
+        document.getElementById('btnPause').click();
+        const paused=getComputedStyle(pad).display;
+        document.querySelector('[data-act="menu"]').click();
+        const menu=getComputedStyle(pad).display;
+        return {menuVisible:menuVisible,playing:playing,paused:paused,menu:menu};
+      })()`);
+      assert(r.menuVisible === 'none', 'the touch pads are visible on the menu');
+      assert(r.playing === 'block', 'the touch pads are hidden while driving');
+      assert(r.paused === 'none', 'the touch pads are visible while paused');
+      assert(r.menu === 'none', 'the touch pads are visible back on the menu');
     }
   }
 ];

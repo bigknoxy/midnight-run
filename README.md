@@ -149,11 +149,28 @@ VERSION             semver, bumped automatically by CI
 .github/workflows/  CI + Pages deploy + automatic release
 ```
 
+### The leaderboard
+
+`serve.py` is both the static server and the leaderboard API:
+
+```
+GET  /leaderboard.json   -> {endpoint, updated, entries[]}
+GET  /api/leaderboard    -> the same document
+POST /api/leaderboard    -> {name, score, dist, city, skin}
+```
+
+Scores live in the **archon** durable state store (project scoped, revision tracked,
+audited). Every accepted score is also appended to a local write-ahead journal, so a
+score is never lost if the process restarts mid-write; the journal is replayed on
+startup and trimmed once the store confirms the entry. The board is mirrored into
+`leaderboard.json`, which is what the static site serves, and the mirror is published
+to the repository (debounced) so the GitHub Pages copy stays current.
+
 ### The test suite
 
 ```bash
-node test/run.mjs          # static validation + 18 browser tests
-node test/run.mjs --api    # also exercises the leaderboard service
+node test/run.mjs          # static validation + browser suite + phone viewport
+node test/run.mjs --api    # also exercises the leaderboard service (needs archon)
 ```
 
 The browser tests drive the real game in headless Chrome: they hold the throttle,

@@ -21,6 +21,11 @@ async function waitForServer() {
   throw new Error('leaderboard service did not start');
 }
 
+export function available() {
+  const r = spawnSync('archon', ['state', 'list'], { encoding: 'utf-8' });
+  return r.status === 0;
+}
+
 export const apiSuite = [
   {
     name: 'serves a leaderboard document with the write endpoint',
@@ -70,6 +75,48 @@ export const apiSuite = [
       assert((r.headers.get('access-control-allow-methods') || '').includes('POST'), 'POST not allowed');
       const body = await r.text();
       eq(body, '', 'a 204 must not carry a body');
+    }
+  },
+  {
+    name: 'concurrent posts do not lose a score',
+    async run() {
+      const names = ['RACEONE', 'RACETWO', 'RACETHREE'];
+      const results = await Promise.all(names.map((n, i) =>
+        fetch(BASE + '/api/leaderboard', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: n, score: 100 + i, dist: 10 })
+        }).then(r => r.json())));
+      for (const r of results) assert(r && r.ok, 'a concurrent post was rejected');
+      // give the background writer a moment, then read the board back
+      let board = { entries: [] };
+      for (let i = 0; i < 40; i++) {
+        board = await (await fetch(BASE + '/leaderboard.json')).json();
+        if (names.every(n => board.entries.some(e => e.name === n))) break;
+        await sleep(500);
+      }
+      for (const n of names) {
+        assert(board.entries.some(e => e.name === n), 'a concurrent score was lost: ' + n);
+      }
+    }
+  },
+  {
+    name: 'a post before any read still keeps the stored board',
+    async run(ctx) {
+      const ctx_restart = ctx.restart;
+      const seed = 'PRESEED';
+      await fetch(BASE + '/api/leaderboard', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: seed, score: 777, dist: 77 })
+      });
+      // wait for the writer so the store really holds it
+      for (let i = 0; i < 40; i++) {
+        const b = await (await fetch(BASE + '/leaderboard.json')).json();
+        if (b.entries.some(e => e.name === seed)) break;
+        await sleep(500);
+      }
+      await ctx_restart();
+      const after = await (await fetch(BASE + '/leaderboard.json')).json();
+      assert(after.entries.some(e => e.name === seed), 'the stored board was wiped');
     }
   },
   {
