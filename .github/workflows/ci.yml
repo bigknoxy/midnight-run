@@ -53,6 +53,7 @@ jobs:
           cp index.html   site/game.html
           cp index.html   site/midnight-run.html
           cp README.md    site/README.md
+          cp HANDOFF.md   site/HANDOFF.md
           cp CHANGELOG.md site/CHANGELOG.md
           cp docs/screenshot.jpg site/docs/screenshot.jpg
           cp leaderboard.json site/leaderboard.json 2>/dev/null || echo '{}' > site/leaderboard.json
