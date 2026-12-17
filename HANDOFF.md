@@ -15,7 +15,7 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 * **How it is verified**: `node test/run.mjs` drives the real game in headless Chrome; CI runs it and
   **blocks the deploy if it fails**. `agy --model gemini-4-neon-high` is used as an independent reviewer.
 * **Right now**: the game, the CI, the Pages deploy, the releases, the versioning and the leaderboard
-  service all work. The full suite is green: **40 passed, 0 failed** (desktop + phone + landscape +
+  service all work. The full suite is green: **47 passed, 0 failed** (desktop + phone + landscape +
   short-portrait + WebGL-unavailable + leaderboard service). Four independent `agy` review rounds
   have been run and every BLOCKER/MAJOR fixed.
 
@@ -36,8 +36,8 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 | Releases | v1.0.0 … v1.0.3, each with `index.html` attached |
 
 ### Open
-**Nothing known.** The full suite is green: **40 passed, 0 failed**
-(`node test/run.mjs --api` — static + 25 desktop tests + 2 phone + landscape + short-portrait +
+**Nothing known.** The full suite is green: **47 passed, 0 failed**
+(`node test/run.mjs --api` — static + 32 desktop tests + 2 phone + landscape + short-portrait +
 WebGL-unavailable + 9 leaderboard-service tests). Reviewer rounds 3 and 4 (this stretch) found and
 all fixes are landed:
 * **Leaderboard service**: WAL is scoped per `LEADERBOARD_DOC`; startup loads Archon *before*
@@ -59,7 +59,11 @@ all fixes are landed:
   Archon persistence; reset-confirmation, city-rebuild, paused-hotkeys and touch-release
   assertions are now real.
 
-The suite takes **≈7 min** on this host; the CI runner does it in ~2 min.
+The suite takes **≈8–10 min** on this host; the CI runner does it in ~2 min.
+
+Implemented from the GitHub backlog (#7, #13, #14, #19, #20, #24): random default callsigns,
+leaderboard city/skin filters + your-rank row + badges, save export/import, Gamepad API support,
+background auto-pause + unload guard. Remaining backlog items are tracked as GitHub issues #8–#26.
 
 ---
 

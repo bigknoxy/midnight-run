@@ -201,6 +201,47 @@ export const suite = [
     }
   },
   {
+    name: 'a fresh profile gets a valid random callsign that survives reload',
+    async run(p) {
+      const first = await p.evaluate(`(function(){
+        const s=JSON.parse(localStorage.getItem('mr.save.v2')||'{}');
+        return {name:SAVE.name, stored:s.name};
+      })()`);
+      assert(first.name && first.name.length >= 1 && first.name.length <= 12, 'fresh callsign is empty or too long: ' + JSON.stringify(first.name));
+      assert(/^[A-Z0-9 _-]+$/.test(first.name), 'fresh callsign has invalid characters: ' + first.name);
+      eq(first.stored, first.name, 'random callsign was not persisted on first boot');
+      await p.goto(GAME, 600);
+      const second = await p.evaluate('SAVE.name');
+      eq(second, first.name, 'callsign changed after a reload');
+    }
+  },
+  {
+    name: 'clearing the callsign never persists an empty name',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="settings"]').click();
+        const nm=document.getElementById('optName');
+        const original=SAVE.name;
+        nm.value=''; nm.dispatchEvent(new Event('input',{bubbles:true})); nm.dispatchEvent(new Event('change',{bubbles:true}));
+        const afterClear=SAVE.name;
+        nm.value='new pilot!'; nm.dispatchEvent(new Event('change',{bubbles:true}));
+        const cleaned=SAVE.name;
+        nm.value=''; nm.dispatchEvent(new Event('blur'));
+        const afterBlur=SAVE.name;
+        const stored=JSON.parse(localStorage.getItem('mr.save.v2')||'{}').name;
+        return {original,afterClear,cleaned,afterBlur,stored,value:nm.value};
+      })()`);
+      assert(r.original && /^[A-Z0-9 _-]+$/.test(r.original), 'no valid starting callsign');
+      eq(r.afterClear, r.original, 'clearing the input wiped the callsign');
+      eq(r.cleaned, 'NEW PILOT', 'custom callsign was not sanitised/applied');
+      eq(r.afterBlur, 'NEW PILOT', 'empty blur did not restore a valid callsign');
+      eq(r.stored, 'NEW PILOT', 'callsign persistence mismatch');
+      eq(r.value, 'NEW PILOT', 'input still shows an empty callsign');
+    }
+  },
+  {
     name: 'the save survives a page reload',
     async run(p) {
       await p.evaluate(`(function(){
@@ -291,6 +332,64 @@ export const suite = [
       assert(r.focused, 'the callsign field lost focus');
       assert(r.panelOpen, 'typing P closed the settings panel');
       assert(r.paused, 'typing P resumed the game');
+    }
+  },
+  {
+    name: 'leaderboard rows show known city and skin badges safely',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        LB.entries=[
+          {name:'ALPHA',score:100,dist:50,city:'neo',skin:'vapor',ts:1},
+          {name:'BRAVO',score:90,dist:40,city:'<img src=x>',skin:'nope',ts:2},
+          {name:'CHARLIE',score:80,dist:30,ts:3}
+        ];
+        LB.ready=true; renderPanel('scores');
+        const card=document.getElementById('panelCard');
+        return {text:card.textContent,html:card.innerHTML,
+                badges:[...card.querySelectorAll('.badge')].map(b=>b.textContent)};
+      })()`);
+      assert(/NEO-TOKYO/.test(r.text), 'city badge missing');
+      assert(/VAPOR WAVE/.test(r.text), 'skin badge missing');
+      assert(r.badges.length === 2, 'unknown/invalid ids should not produce badges: ' + JSON.stringify(r.badges));
+      assert(!/<img/i.test(r.html), 'unsafe city value was injected as HTML');
+    }
+  },
+  {
+    name: 'leaderboard filters by city and skin and shows your rank outside the top ten',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const entries=[];
+        for(let i=0;i<11;i++)entries.push({name:'P'+i,score:1000-i,dist:500,city:'kowloon',skin:'noir',ts:i});
+        entries.push({name:'ME',score:100,dist:50,city:'kowloon',skin:'toxic',ts:20});
+        entries.push({name:'NEO1',score:900,dist:400,city:'neo',skin:'noir',ts:21});
+        LB.entries=entries; LB.ready=true; SAVE.name='ME';
+        document.getElementById('btnScores').click();
+        const card=()=>document.getElementById('panelCard');
+        const allRank=!!card().querySelector('.yourrank');
+        const citySel=card().querySelector('[data-filter="city"]');
+        citySel.value='kowloon'; citySel.dispatchEvent(new Event('change',{bubbles:true}));
+        const kowloonRows=card().querySelectorAll('.tbl tbody tr').length;
+        const kowloonRank=card().querySelector('.yourrank');
+        const rankText=kowloonRank?kowloonRank.textContent:'';
+        const citySel2=card().querySelector('[data-filter="city"]');
+        citySel2.value='offshore'; citySel2.dispatchEvent(new Event('change',{bubbles:true}));
+        const empty=card().textContent.indexOf('no entries match')>=0;
+        const citySel3=card().querySelector('[data-filter="city"]');
+        citySel3.value='kowloon'; citySel3.dispatchEvent(new Event('change',{bubbles:true}));
+        const skinSel=card().querySelector('[data-filter="skin"]');
+        skinSel.value='toxic'; skinSel.dispatchEvent(new Event('change',{bubbles:true}));
+        const toxicRows=card().querySelectorAll('.tbl tbody tr').length;
+        const toxicHasMe=/ME/.test(card().textContent);
+        const toxicRank=!!card().querySelector('.yourrank');
+        document.querySelector('[data-act="close"]').click();
+        return {allRank,kowloonRows,rankText,empty,toxicRows,toxicHasMe,toxicRank};
+      })()`);
+      assert(r.allRank, 'your-rank row missing when ranked outside top 10');
+      assert(r.kowloonRows === 10, 'expected top 10 rows for kowloon, got ' + r.kowloonRows);
+      assert(/#12/.test(r.rankText) && /ME/.test(r.rankText), 'your-rank row is wrong: ' + r.rankText);
+      assert(r.empty, 'empty filter state not shown');
+      assert(r.toxicRows === 1 && r.toxicHasMe, 'skin filter did not isolate the matching entry');
+      assert(!r.toxicRank, 'your-rank row should not duplicate a player already in the visible rows');
     }
   },
   {
@@ -413,7 +512,7 @@ export const suite = [
         const midScores=SAVE.scores.length;
         document.querySelector('[data-act="reset"]').click();   // second click wipes
         const after={scores:SAVE.scores.length,best:SAVE.best.dist,tag:document.getElementById('best').textContent,
-                     totals:SAVE.totals.dist, stored:JSON.parse(localStorage.getItem('mr.save.v2')||'{}')};
+                     totals:SAVE.totals.dist, stored:JSON.parse(localStorage.getItem('mr.save.v2')||'{}'), name:SAVE.name};
         return {before:before,after:after,armed:armed,midScores:midScores};
       })()`);
       assert(r.before.scores > 0, 'no run was recorded to begin with');
@@ -422,6 +521,7 @@ export const suite = [
       assert(r.after.scores === 0, 'scores survived the reset');
       assert(r.after.best === 0, 'the best distance survived the reset');
       assert(r.after.totals === 0, 'the totals survived the reset');
+      assert(r.after.name && /^[A-Z0-9 _-]{1,12}$/.test(r.after.name), 'reset did not leave a valid random callsign: ' + r.after.name);
       assert(r.after.tag.indexOf('0 M') >= 0, 'the menu readout still shows the old best: ' + r.after.tag);
     }
   },
@@ -504,6 +604,50 @@ export const suite = [
     }
   },
   {
+    name: 'save export and import round-trip and reject invalid data',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        SAVE.totals.dist=20000; SAVE.skin=2; SAVE.city=1; SAVE.units='mph'; SAVE.name='EXPORTER';
+        persist();
+        const json=window.__exportSave();
+        const parsed=JSON.parse(json);
+        SAVE=freshSave(); persist(); applyCity(); rebuildCarMesh();
+        const ok=window.__importSave(json);
+        const after={name:SAVE.name,dist:SAVE.totals.dist,skin:SAVE.skin,city:SAVE.city,units:SAVE.units,
+                     fog:FOG_COL.slice(),stored:JSON.parse(localStorage.getItem('mr.save.v2')||'{}')};
+        const beforeName=SAVE.name;
+        const bad=[window.__importSave('not json'),window.__importSave('{"evil":1}'),
+                   window.__importSave('[]'),window.__importSave(JSON.stringify({totals:{dist:1},x:'a'.repeat(20001)}))];
+        const afterBad={name:SAVE.name,dist:SAVE.totals.dist};
+        // the Settings UI exposes export/import and the import box
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="settings"]').click();
+        const hasExport=!!document.querySelector('[data-act="export"]');
+        const hasImport=!!document.querySelector('[data-act="import"]');
+        document.querySelector('[data-act="import"]').click();
+        const boxOpen=document.getElementById('importBox').classList.contains('on');
+        return {ok,parsed:{name:parsed.name,dist:parsed.totals.dist},after,okBad:bad,afterBad,beforeName,
+                hasExport,hasImport,boxOpen};
+      })()`);
+      assert(r.ok, 'valid save export did not import');
+      eq(r.parsed.name, 'EXPORTER', 'exported name');
+      eq(r.parsed.dist, 20000, 'exported distance');
+      eq(r.after.name, 'EXPORTER', 'imported name');
+      eq(r.after.dist, 20000, 'imported distance');
+      eq(r.after.skin, 2, 'imported skin');
+      eq(r.after.city, 1, 'imported city');
+      eq(r.after.units, 'mph', 'imported units');
+      assert(String(r.after.fog) !== String([0.040,0.052,0.105]), 'imported city palette was not applied');
+      eq(r.after.stored.name, 'EXPORTER', 'imported save was not persisted');
+      for (const b of r.okBad) assert(b === false, 'invalid import was accepted');
+      eq(r.afterBad.name, r.beforeName, 'invalid import changed the live save');
+      eq(r.afterBad.dist, 20000, 'invalid import corrupted the live totals');
+      assert(r.hasExport && r.hasImport, 'Settings is missing export/import buttons');
+      assert(r.boxOpen, 'the import box did not open');
+    }
+  },
+  {
     name: 'a corrupt save file is recovered instead of bricking the game',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -525,6 +669,75 @@ export const suite = [
         assert(!c.threw, 'a corrupt save threw: ' + c.threw);
         assert(c.ok, 'a corrupt save was not recovered');
       }
+    }
+  },
+  {
+    name: 'gamepad input drives, steers, boosts and toggles pause',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const orig=navigator.getGamepads;
+        const pad={connected:true,axes:[0,0,0,0],buttons:[]};
+        for(let i=0;i<17;i++)pad.buttons[i]={pressed:false,value:0};
+        Object.defineProperty(navigator,'getGamepads',{configurable:true,value:()=>[pad]});
+        try{
+          window.__start(); window.__key('KeyW',false);
+          const b=(i,v)=>{pad.buttons[i]={pressed:v>0.5,value:v};};
+          b(7,1);
+          for(let i=0;i<120;i++)update(1/60);
+          const speed=G.car.speed;
+          b(7,0);
+          pad.axes[0]=1;
+          for(let i=0;i<30;i++)update(1/60);
+          const steer=G.car.steer, latVel=G.car.latVel;
+          pad.axes[0]=0;
+          const boost0=G.car.boost; b(0,1);
+          for(let i=0;i<30;i++)update(1/60);
+          const boost1=G.car.boost; b(0,0);
+          b(9,1); frame(1/60);
+          const paused=G.paused, panelOpen=PANEL==='pause';
+          b(9,0); frame(1/60);
+          b(9,1); frame(1/60);
+          const resumed=!G.paused && !PANEL;
+          b(9,0);
+          return {speed,steer,latVel,boost0,boost1,paused,panelOpen,resumed};
+        }finally{Object.defineProperty(navigator,'getGamepads',{configurable:true,value:orig});}
+      })()`);
+      assert(r.speed > 10, 'gamepad throttle did not move the car: ' + r.speed);
+      assert(r.steer > 0.2 && r.latVel > 0, 'gamepad stick did not steer: ' + JSON.stringify(r));
+      assert(r.boost1 < r.boost0 - 2, 'gamepad nitrous did not drain boost');
+      assert(r.paused && r.panelOpen, 'gamepad Start did not pause and open the pause panel');
+      assert(r.resumed, 'gamepad Start did not resume/close the panel');
+    }
+  },
+  {
+    name: 'hiding the tab pauses the run and unload is guarded only while driving',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start(); window.__key('KeyW',true);
+        for(let i=0;i<60;i++)update(1/60);
+        window.__key('KeyW',false);
+        const evUnload=(()=>{const e=new Event('beforeunload',{cancelable:true});window.dispatchEvent(e);return e.defaultPrevented;})();
+        const old=Object.getOwnPropertyDescriptor(document,'hidden');
+        Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+        document.dispatchEvent(new Event('visibilitychange'));
+        const paused=G.paused, panelOpen=PANEL==='pause'&&document.getElementById('panel').classList.contains('on');
+        const d0=G.dist; for(let i=0;i<20;i++)frame(1/60); const d1=G.dist;
+        const evPaused=(()=>{const e=new Event('beforeunload',{cancelable:true});window.dispatchEvent(e);return e.defaultPrevented;})();
+        Object.defineProperty(document,'hidden',{configurable:true,get:()=>false});
+        document.dispatchEvent(new Event('visibilitychange'));
+        const stillPaused=G.paused;
+        if(old)Object.defineProperty(document,'hidden',old); else delete document.hidden;
+        document.querySelector('[data-act="resume"]').click();
+        toMenu();
+        const evMenu=(()=>{const e=new Event('beforeunload',{cancelable:true});window.dispatchEvent(e);return e.defaultPrevented;})();
+        return {evUnload,paused,panelOpen,advanced:d1-d0,evPaused,stillPaused,evMenu};
+      })()`);
+      assert(r.evUnload, 'beforeunload was not guarded while actively driving');
+      assert(r.paused && r.panelOpen, 'hiding the tab did not pause and show the pause panel');
+      assert(r.advanced === 0, 'the run advanced while hidden');
+      assert(!r.evPaused, 'beforeunload remained guarded while paused');
+      assert(r.stillPaused, 'returning to the tab auto-resumed the game');
+      assert(!r.evMenu, 'beforeunload was guarded on the menu');
     }
   },
   {

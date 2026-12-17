@@ -141,10 +141,24 @@
   .tbl td:first-child{color:rgba(190,215,255,.42);width:36px}
   .tbl td.me{color:#5ff0ff}
   .tbl tr.me td{color:#5ff0ff}
+  .badges{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+  .badge{font-size:8px;letter-spacing:.12em;padding:2px 5px;border:1px solid rgba(150,200,255,.18);
+    color:rgba(190,215,255,.55);white-space:nowrap}
+  .filters{display:flex;gap:8px;margin:0 0 10px;flex-wrap:wrap}
+  .filters select{background:rgba(20,32,60,.5);border:1px solid rgba(150,200,255,.28);color:#dff4ff;
+    font-family:inherit;font-size:10px;letter-spacing:.16em;padding:8px 10px;text-transform:uppercase;min-width:0;flex:1}
+  .yourrank{display:flex;gap:10px;justify-content:space-between;align-items:center;margin-top:8px;
+    padding:8px 10px;border:1px solid rgba(95,240,255,.35);background:rgba(95,240,255,.08);
+    font-size:11px;letter-spacing:.12em;color:#5ff0ff}
   .tabs{display:flex;gap:8px;margin-bottom:10px}
   input.txt{background:rgba(8,12,24,.85);border:1px solid rgba(150,200,255,.25);color:#eafcff;
     font-family:inherit;font-size:12px;letter-spacing:.14em;padding:9px 11px;width:168px;text-transform:uppercase;
     user-select:text;-webkit-user-select:text;touch-action:auto;pointer-events:auto;}
+  #importBox{margin-top:10px;display:none;}
+  #importBox.on{display:block;}
+  #importBox textarea{width:100%;min-height:84px;background:rgba(8,12,24,.85);border:1px solid rgba(150,200,255,.25);
+    color:#eafcff;font-family:inherit;font-size:13px;letter-spacing:.04em;padding:9px 11px;resize:vertical;
+    touch-action:auto;user-select:text;-webkit-user-select:text;pointer-events:auto;}
   .hudbtn{position:absolute;pointer-events:auto;cursor:pointer;border:1px solid rgba(150,200,255,.22);
     background:rgba(8,14,28,.55);color:rgba(215,235,255,.82);font-size:13px;letter-spacing:.1em;
     width:36px;height:32px;display:flex;align-items:center;justify-content:center}
@@ -198,6 +212,7 @@
     #rule{width:74vw;}
     #prompt{font-size:11px;letter-spacing:.3em;margin-top:34px;}
     input.txt{font-size:16px;width:150px;}
+    #importBox textarea{font-size:16px;}
   }
   @media (max-width:360px){
     #tLeft{left:calc(10px + env(safe-area-inset-left,0px));bottom:calc(88px + env(safe-area-inset-bottom,0px));width:64px;height:64px;}
@@ -304,6 +319,7 @@
       <span><b>A D / ← →</b>Steer</span><span><b>SPACE</b>Nitrous</span>
       <span><b>C</b>Camera</span><span><b>P</b>Pause</span>
       <span><b>M</b>Audio</span><span><b>R</b>Restart</span>
+      <span><b>PAD</b>Stick / RT / A / Start</span>
       <span id="touchHint" style="display:none"><b style="color:#ffb08a">TOUCH</b>Use the on-screen pads</span>
     </div>
     <div class="menubtns">
@@ -444,13 +460,27 @@ const CITIES=[
 const SAVE_KEY='mr.save.v2';
 const DEFAULT_SAVE={name:'',units:'kmh',skin:0,city:0,muted:false,bloom:true,
   best:{score:0,dist:0,combo:0},totals:{dist:0,score:0,runs:0},scores:[]};
-function freshSave(){return JSON.parse(JSON.stringify(DEFAULT_SAVE));}
-function loadSave(){
+const CALL_ADJ=['NIGHT','NEON','GHOST','MIDNIGHT','CHROME','VAPOR','ECHO','SOLAR','LUNAR','TURBO','NOVA','RAZOR','SHADOW','PULSE','COBALT','AMBER'];
+const CALL_NOUN=['FOX','WOLF','HAWK','RUNNER','DRIVER','RIDER','SPARK','STORM','BLADE','COMET','PHANTOM','TIGER','RAVEN','VIPER','ACE','GLIDER'];
+function cleanCallsign(v){return String(v==null?'':v).toUpperCase().replace(/[^A-Z0-9 _-]/g,'').trim().slice(0,12);}
+function randomCallsign(){
+  const pick=a=>a[Math.floor(Math.random()*a.length)];
+  const adj=pick(CALL_ADJ), noun=pick(CALL_NOUN);
+  const digits=String(100+Math.floor(Math.random()*900)).slice(0,3);
+  const opts=[];
+  const combo=(Math.random()<0.5?adj+' '+noun:adj+noun);
+  if(combo.length<=12)opts.push(combo);
+  if(adj.length<=7)opts.push(adj.slice(0,7)+'-'+digits);
+  if(noun.length<=8)opts.push(noun.slice(0,8)+String(10+Math.floor(Math.random()*90)));
+  if(adj.length<=6)opts.push(adj+digits);
+  return cleanCallsign(pick(opts.length?opts:['RUNNER'+digits]))||'RUNNER'+digits;
+}
+function freshSave(){const d=JSON.parse(JSON.stringify(DEFAULT_SAVE)); d.name=randomCallsign(); return d;}
+function sanitiseSave(s,fallbackName){
   const d=freshSave();
-  let s=null;
-  try{const raw=localStorage.getItem(SAVE_KEY); if(raw)s=JSON.parse(raw);}catch(e){s=null;}
-  if(!s||typeof s!=='object'){ migrateLegacy(d); return d; }
-  if(typeof s.name==='string')d.name=s.name.toUpperCase().replace(/[^A-Z0-9 _-]/g,'').slice(0,12);
+  if(fallbackName){const n=cleanCallsign(fallbackName); if(n)d.name=n;}
+  if(!s||typeof s!=='object'||Array.isArray(s))return d;
+  if(typeof s.name==='string'){const n=cleanCallsign(s.name); if(n)d.name=n;}
   if(s.units==='kmh'||s.units==='mph')d.units=s.units;
   if(typeof s.muted==='boolean')d.muted=s.muted;
   if(typeof s.bloom==='boolean')d.bloom=s.bloom;
@@ -476,6 +506,20 @@ function loadSave(){
   }
   if(d.totals.dist<SKINS[d.skin].unlock)d.skin=0;
   if(d.totals.dist<CITIES[d.city].unlock)d.city=0;
+  return d;
+}
+let _nameNeedsPersist=false;
+function loadSave(){
+  let s=null;
+  try{const raw=localStorage.getItem(SAVE_KEY); if(raw)s=JSON.parse(raw);}catch(e){s=null;}
+  if(!s||typeof s!=='object'||Array.isArray(s)){
+    _nameNeedsPersist=true;
+    const d=sanitiseSave(null);
+    migrateLegacy(d);
+    return d;
+  }
+  if(typeof s.name!=='string'||!cleanCallsign(s.name))_nameNeedsPersist=true;
+  const d=sanitiseSave(s);
   migrateLegacy(d);
   return d;
 }
@@ -488,7 +532,28 @@ function migrateLegacy(d){
   }catch(e){}
 }
 let SAVE=loadSave();
+if(_nameNeedsPersist)persist();
 function persist(){try{localStorage.setItem(SAVE_KEY,JSON.stringify(SAVE));return true;}catch(e){return false;}}
+function exportSave(){return JSON.stringify(SAVE);}
+function importSave(text){
+  try{
+    if(typeof text!=='string'||text.length>20000)return false;
+    const obj=JSON.parse(text);
+    if(!obj||typeof obj!=='object'||Array.isArray(obj))return false;
+    const known=['name','units','skin','city','muted','bloom','best','totals','scores'];
+    if(!known.some(k=>Object.prototype.hasOwnProperty.call(obj,k)))return false;
+    SAVE=sanitiseSave(obj,SAVE.name);
+    persist();
+    G.muted=SAVE.muted;
+    if(audio.master)audio.master.gain.value=SAVE.muted?0:0.85;
+    applyCity(); rebuildCarMesh();
+    lastHud.b=-1; lastHud.ul=null; lastHud.d=-1; lastHud.s=-1; lastHud.gear=-1; lastHud.rpm=-1;
+    updateHUD(0);
+    const best=document.getElementById('best');
+    if(best)best.textContent='PERSONAL BEST — '+SAVE.best.dist+' M · '+SAVE.best.score+' PTS';
+    return true;
+  }catch(e){return false;}
+}
 function unlockedSkin(i){return SAVE.totals.dist>=SKINS[i].unlock;}
 function unlockedCity(i){return SAVE.totals.dist>=CITIES[i].unlock;}
 function activeSkin(){return SKINS[clamp(SAVE.skin|0,0,SKINS.length-1)];}
@@ -1562,6 +1627,39 @@ function clearInputs(){
   for(let i=0;i<btns.length;i++)btns[i].classList.remove('act');
 }
 let steerSmooth=0;
+let _padPauseHeld=false;
+function readGamepad(){
+  try{
+    if(!navigator.getGamepads)return null;
+    const pads=navigator.getGamepads();
+    if(!pads)return null;
+    for(let i=0;i<pads.length;i++){
+      const p=pads[i]; if(!p||!p.connected)continue;
+      const bt=p.buttons||[], ax=p.axes||[];
+      const btn=(n)=>{const v=bt[n]; if(v==null)return 0; if(typeof v==='number')return v; return v.pressed?1:(v.value||0);};
+      let steer=Math.abs(ax[0]||0)<0.15?0:clamp(ax[0]||0,-1,1);
+      if(btn(14)>0.5)steer=-1; else if(btn(15)>0.5)steer=1;
+      let throttle=btn(7);
+      if(bt[7]==null&&ax.length>5){const t=(ax[5]+1)/2; if(t>0.1)throttle=Math.max(throttle,t);}
+      return {steer,throttle,brake:Math.max(btn(6),btn(4)),nitro:btn(0)>0.5,start:btn(9)>0.5};
+    }
+  }catch(e){}
+  return null;
+}
+function pollGamepadPause(){
+  const pad=readGamepad();
+  const pressed=!!(pad&&pad.start);
+  const ae=document.activeElement;
+  const typing=!!(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable));
+  if(pressed&&!_padPauseHeld&&!typing){
+    if(PANEL){setPanel(null);setPaused(false);}
+    else if(G.state==='play'){
+      if(G.paused)setPaused(false);
+      else{setPaused(true);setPanel('pause');}
+    }
+  }
+  _padPauseHeld=pressed;
+}
 function isTyping(e){
   const t=e.target;
   return !!(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable));
@@ -1584,7 +1682,14 @@ window.addEventListener('keydown',e=>{
 });
 window.addEventListener('keyup',e=>{keys[e.code]=false;});
 window.addEventListener('blur',clearInputs);
-document.addEventListener('visibilitychange',()=>{if(document.hidden)clearInputs();});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden)return;
+  clearInputs();
+  if(G.state==='play'&&!G.paused){ setPaused(true); if(!PANEL)setPanel('pause'); }
+});
+window.addEventListener('beforeunload',e=>{
+  if(G.state==='play'&&!G.paused){ e.preventDefault(); e.returnValue=''; return ''; }
+});
 /* touch controls: drive the same key map */
 (function(){
   const pad=document.getElementById('touch');
@@ -2190,11 +2295,12 @@ function update(dt){
   const c=G.car;
   const playing=G.state==='play'&&!G.paused;
   const menu=G.state==='menu';
+  const gp=playing?readGamepad():null;
   let throttle=0,brake=0,steerIn=0;
   if(playing){
-    throttle=(keys.KeyW||keys.ArrowUp)?1:0;
-    brake=(keys.KeyS||keys.ArrowDown)?1:0;
-    steerIn=((keys.KeyD||keys.ArrowRight)?1:0)-((keys.KeyA||keys.ArrowLeft)?1:0);
+    throttle=(keys.KeyW||keys.ArrowUp||(gp&&gp.throttle>0.12))?1:0;
+    brake=(keys.KeyS||keys.ArrowDown||(gp&&gp.brake>0.12))?1:0;
+    steerIn=clamp(((keys.KeyD||keys.ArrowRight)?1:0)-((keys.KeyA||keys.ArrowLeft)?1:0)+(gp?gp.steer:0),-1,1);
   }else if(menu){
     throttle=1;
     steerIn=clamp(-c.lat*0.10+Math.sin(G.time*0.25)*0.16,-1,1);
@@ -2206,7 +2312,7 @@ function update(dt){
   else if(throttle)acc+=17.0*(1-0.52*clamp(c.speed/MAXS,0,1));
   acc-=c.speed*0.20;
   acc-=1.1;
-  const wantBoost=playing&&!brake&&keys.Space&&c.boost>(c.boosting?0.4:8)&&(throttle>0||c.speed>2);
+  const wantBoost=playing&&!brake&&(keys.Space||(gp&&gp.nitro))&&c.boost>(c.boosting?0.4:8)&&(throttle>0||c.speed>2);
   if(wantBoost&&!c.boosting)audio.boostStart();
   c.boosting=wantBoost;
   if(wantBoost){
@@ -2396,7 +2502,7 @@ document.getElementById('crash').addEventListener('click',()=>{if(G.state==='cra
    PANELS · SETTINGS · SCORES · GLOBAL LEADERBOARD
    ============================================================ */
 let PANEL=null;
-let _resetArmed=false;
+let _resetArmed=false, _importOpen=false;
 let LB={endpoint:'',entries:[],updated:0,ready:false};
 function fmtSpeed(mps){return SAVE.units==='mph'?Math.round(mps*2.23693629):Math.round(mps*3.6);}
 function fmtUpdated(ms){const d=new Date(Number(ms));if(isNaN(d.getTime()))return 'no updates yet';return d.toISOString().slice(0,16).replace('T',' ')+' UTC';}
@@ -2420,7 +2526,7 @@ function setPanel(kind){
   const p=document.getElementById('panel');
   PANEL=kind;
   if(kind)clearInputs();
-  if(kind!=='settings')_resetArmed=false;
+  if(kind!=='settings'){_resetArmed=false;_importOpen=false;}
   if(!kind){p.classList.remove('on');syncBodyClass();return;}
   p.classList.add('on');
   renderPanel(kind);
@@ -2482,7 +2588,17 @@ function settingsHTML(){
    '<div class="row"><span>Speed units<small>speedometer and readouts</small></span>'+
      '<button class="opt'+(SAVE.units==='mph'?' sel':'')+'" data-act="units">'+unitLabel()+'</button></div>'+
    '<div class="row"><span>Callsign<small>shown on the leaderboard</small></span>'+
-     '<input class="txt" id="optName" maxlength="12" value="'+esc(SAVE.name||'')+'" placeholder="ANON"></div>'+
+     '<input class="txt" id="optName" maxlength="12" value="'+esc(SAVE.name||'')+'" placeholder="RANDOM"></div>'+
+   '<div class="row"><span>Profile backup<small>export or import save JSON</small></span>'+
+     '<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">'+
+     '<button class="opt" data-act="export">EXPORT</button>'+
+     '<button class="opt" data-act="import">IMPORT</button></span></div>'+
+   '<div id="importBox" class="'+(_importOpen?'on':'')+'">'+
+     '<textarea id="importText" placeholder="Paste a MIDNIGHT RUN save JSON here"></textarea>'+
+     '<div class="btns" style="margin-top:10px">'+
+       '<div class="btn2 pri" data-act="import-apply">Apply import</div>'+
+       '<div class="btn2" data-act="import-cancel">Cancel</div>'+
+     '</div></div>'+
    '<div class="row"><span>Audio<small>engine, tyres and score</small></span>'+
      '<button class="opt'+(SAVE.muted?'':' sel')+'" data-act="audio">'+(SAVE.muted?'OFF':'ON')+'</button></div>'+
    '<div class="row"><span>Bloom<small>post-processing glow</small></span>'+
@@ -2494,24 +2610,47 @@ function settingsHTML(){
      '<div class="btn2" data-act="reset">'+(_resetArmed?'CONFIRM RESET':'Reset save')+'</div>'+
    '</div>';
 }
-function scoreRows(list,meName){
-  if(!list.length)return '<tr><td colspan="3" style="color:rgba(190,215,255,.4);text-align:center;padding:22px">no runs recorded yet</td></tr>';
+function cityDisplayName(id){const c=CITIES.find(c=>c.id===id);return c?c.name:'';}
+function skinDisplayName(id){const s=SKINS.find(s=>s.id===id);return s?s.name:'';}
+function entryBadges(r){
+  const city=cityDisplayName(String(r.city||''));
+  const skin=skinDisplayName(String(r.skin||''));
+  if(!city&&!skin)return '';
+  return '<div class="badges">'+(city?'<span class="badge">'+esc(city)+'</span>':'')+
+    (skin?'<span class="badge">'+esc(skin)+'</span>':'')+'</div>';
+}
+function scoreRows(list,meName,emptyMsg){
+  if(!list.length)return '<tr><td colspan="3" style="color:rgba(190,215,255,.4);text-align:center;padding:22px">'+
+    esc(emptyMsg||'no runs recorded yet')+'</td></tr>';
   return list.slice(0,10).map((r,i)=>{
     const me=(meName&&r.name===meName)?' me':'';
-    return '<tr class="'+me+'"><td>'+(i+1)+'</td><td>'+esc(r.name||'ANON')+'</td><td>'+esc(r.score)+'</td></tr>';
+    return '<tr class="'+me+'"><td>'+(i+1)+'</td><td><div>'+esc(r.name||'ANON')+'</div>'+entryBadges(r)+'</td><td>'+esc(r.score)+'</td></tr>';
   }).join('');
 }
-let SCORES_TAB='global';
+let SCORES_TAB='global', SCORE_CITY='', SCORE_SKIN='';
 function scoresHTML(){
   const me=SAVE.name||'';
   const showGlobal=SCORES_TAB==='global';
-  const list=showGlobal?(LB.entries||[]):(SAVE.scores||[]);
+  let list=(showGlobal?(LB.entries||[]):(SAVE.scores||[])).slice();
+  if(SCORE_CITY)list=list.filter(e=>e.city===SCORE_CITY);
+  if(SCORE_SKIN)list=list.filter(e=>e.skin===SCORE_SKIN);
+  list.sort((a,b)=>b.score-a.score);
+  const myRank=me?list.findIndex(e=>e.name===me):-1;
+  const filtered=!!(SCORE_CITY||SCORE_SKIN);
+  const yourRank=(myRank>=10)?('<div class="yourrank"><span>YOUR RANK</span><span>'+esc(me)+'</span><b>#'+(myRank+1)+'</b><span>'+esc(list[myRank].score)+'</span></div>'):'';
+  let cityOpts='<option value="">CITY: ALL</option>';
+  for(const c of CITIES)cityOpts+='<option value="'+esc(c.id)+'"'+(SCORE_CITY===c.id?' selected':'')+'>'+esc(c.name)+'</option>';
+  let skinOpts='<option value="">SKIN: ALL</option>';
+  for(const sk of SKINS)skinOpts+='<option value="'+esc(sk.id)+'"'+(SCORE_SKIN===sk.id?' selected':'')+'>'+esc(sk.name)+'</option>';
   return '<h3>LEADERBOARD</h3><div class="sub">'+
     (LB.ready?(LB.updated?('global board · '+fmtUpdated(LB.updated)):'global board · no updates yet'):'global board · not reachable')+
     '</div>'+
    '<div class="tabs"><div class="opt'+(showGlobal?' sel':'')+'" data-act="tab-global">Global</div>'+
    '<div class="opt'+((!showGlobal)?' sel':'')+'" data-act="tab-local">Yours</div></div>'+
-   '<table class="tbl"><tbody>'+scoreRows(list,me)+'</tbody></table>'+
+   '<div class="filters"><select data-filter="city" aria-label="Filter by city">'+cityOpts+'</select>'+
+   '<select data-filter="skin" aria-label="Filter by skin">'+skinOpts+'</select></div>'+
+   '<table class="tbl"><tbody>'+scoreRows(list,me,filtered?'no entries match this filter':'no runs recorded yet')+'</tbody></table>'+
+   yourRank+
    '<div class="btns">'+
      '<div class="btn2 pri" data-act="close">Close</div>'+
      '<div class="btn2" data-act="submit">Submit best</div>'+
@@ -2524,19 +2663,30 @@ function renderPanel(kind){
   card.innerHTML = kind==='pause'?pauseHTML():(kind==='settings'?settingsHTML():scoresHTML());
   const nm=document.getElementById('optName');
   if(nm){
-    const applyName=()=>{
-      const clean=nm.value.toUpperCase().replace(/[^A-Z0-9 _-]/g,'').slice(0,12);
-      if(nm.value!==clean)nm.value=clean;
+    const applyName=(fallback)=>{
+      let clean=cleanCallsign(nm.value);
+      if(!clean){
+        if(!fallback)return false;
+        clean=SAVE.name||randomCallsign();
+        nm.value=clean;
+        toast('callsign cannot be empty');
+      }else if(nm.value!==clean)nm.value=clean;
       SAVE.name=clean;
       const okSave=persist();
       if(!okSave)toast('storage unavailable - callsign not saved');
       return okSave;
     };
-    nm.addEventListener('change',()=>{ if(_nameTimer){clearTimeout(_nameTimer);_nameTimer=null;} if(applyName()) toast('callsign saved'); });
-    nm.addEventListener('input',()=>{ if(_nameTimer)clearTimeout(_nameTimer); _nameTimer=setTimeout(()=>{_nameTimer=null;applyName();},400); });
-    nm.addEventListener('blur',()=>{ if(_nameTimer){clearTimeout(_nameTimer);_nameTimer=null;} applyName(); });
+    nm.addEventListener('change',()=>{ if(_nameTimer){clearTimeout(_nameTimer);_nameTimer=null;} if(applyName(true)) toast('callsign saved'); });
+    nm.addEventListener('input',()=>{ if(_nameTimer)clearTimeout(_nameTimer); _nameTimer=setTimeout(()=>{_nameTimer=null;applyName(false);},400); });
+    nm.addEventListener('blur',()=>{ if(_nameTimer){clearTimeout(_nameTimer);_nameTimer=null;} applyName(true); });
   }
 }
+document.getElementById('panelCard').addEventListener('change',e=>{
+  const sel=e.target.closest('[data-filter]'); if(!sel)return;
+  if(sel.dataset.filter==='city')SCORE_CITY=sel.value;
+  if(sel.dataset.filter==='skin')SCORE_SKIN=sel.value;
+  renderPanel('scores');
+});
 document.getElementById('panelCard').addEventListener('click',e=>{
   const t=e.target.closest('[data-act]'); if(!t)return;
   const act=t.dataset.act, val=t.dataset.val;
@@ -2571,6 +2721,24 @@ document.getElementById('panelCard').addEventListener('click',e=>{
   }
   if(act==='submit'){submitBest().then(ok=>{if(PANEL==='scores')renderPanel('scores');});return;}
   if(act==='refresh'){refreshLeaderboard().then(ok=>{if(PANEL==='scores')renderPanel('scores');toast(ok?'refreshed':'could not refresh - offline');});return;}
+  if(act==='export'){
+    const txt=exportSave();
+    const fallback=()=>{_importOpen=true;renderPanel('settings');const ta=document.getElementById('importText');if(ta){ta.value=txt;ta.select();}toast('copy your save from the box');};
+    try{
+      if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(()=>toast('save copied to clipboard')).catch(fallback);}
+      else fallback();
+    }catch(e){fallback();}
+    return;
+  }
+  if(act==='import'){_importOpen=true;renderPanel('settings');const ta=document.getElementById('importText');if(ta)ta.focus();return;}
+  if(act==='import-cancel'){_importOpen=false;renderPanel('settings');return;}
+  if(act==='import-apply'){
+    const ta=document.getElementById('importText');
+    const ok=importSave(ta?ta.value:'');
+    _importOpen=false;renderPanel('settings');
+    toast(ok?'save imported':'invalid save data');
+    return;
+  }
 });
 function fetchWithTimeout(url,opts,ms){
   const ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
@@ -3004,6 +3172,7 @@ resize();
 let lastT=performance.now();
 function frame(dt){
   if(ctxLost)return;
+  pollGamepadPause();
   if(G.state==='play'&&G.paused)updateCamera(dt);
   else update(dt);
   render(dt);
@@ -3062,6 +3231,8 @@ setTimeout(()=>{
    inert during normal play and cost nothing at runtime).
    ------------------------------------------------------------------ */
 window.__start=startGame;
+window.__exportSave=exportSave;
+window.__importSave=importSave;
 window.__key=function(code,down){keys[code]=!!down;};
 window.__shotQueue=[];
 window.__photo=function(ang,dist,height,fov){
