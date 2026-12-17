@@ -23,12 +23,21 @@ import subprocess
 import pathlib
 import urllib.parse
 import threading
+import tempfile
+import re
 
 ROOT = pathlib.Path(__file__).resolve().parent
 DOC = os.environ.get('LEADERBOARD_DOC', 'leaderboard')
 MAX_ENTRIES = 50
-WAL = ROOT / 'leaderboard.wal.jsonl'
+MAX_BODY = 4096
+# One journal per document: a test document must never touch the live journal.
+WAL = pathlib.Path(os.environ.get(
+    'LEADERBOARD_WAL',
+    str(ROOT / ('leaderboard.wal.jsonl' if DOC == 'leaderboard' else f'{DOC}.wal.jsonl'))))
 COMMIT_EVERY = 300.0     # seconds between leaderboard.json commits
+
+VALID_CITIES = {'neo', 'kowloon', 'shibuya', 'offshore'}
+VALID_SKINS = {'noir', 'vapor', 'ember', 'ghost', 'toxic'}
 
 os.chdir(ROOT)
 
@@ -48,16 +57,66 @@ def _archon(*args, stdin=None):
         return None
 
 
-_lock = threading.Lock()
-_board = None            # {'entries': [...], 'revision': n, 'updated': ms}
-_persist_lock = threading.Lock()
+_lock = threading.Lock()          # guards _board / _board_seq / _pending
+_wal_lock = threading.Lock()      # guards every read/write/trim of the WAL file
+_load_lock = threading.Lock()     # serialises store reads (the CLI is slow and lock-hungry)
+_persist_lock = threading.Lock()  # serialises store writes, mirroring and WAL trimming
+_board = None            # {'entries': [...], 'revision': n, 'updated': ms, 'store_loaded': bool}
+_board_seq = 0           # bumped on every accepted post
+_pending = False         # True when the latest board may not be in the store yet
+
+
+def _score(e):
+    v = e.get('score', 0) if isinstance(e, dict) else 0
+    if isinstance(v, bool):
+        return 0
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _ts(e):
+    v = e.get('ts', 0) if isinstance(e, dict) else 0
+    if isinstance(v, bool):
+        return 0
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _key(e):
+    """Unified dedup identity: the same player with the same score is one row."""
+    return (e.get('name'), _score(e))
+
+
+def _wal_id(e):
+    """Exact journal line identity, including the timestamp."""
+    return (e.get('name'), _score(e), _ts(e))
+
+
+def _merge_entries(*lists):
+    """De-duplicate by (name, score), keep the newest ts, sort and trim."""
+    by = {}
+    for lst in lists:
+        for e in lst or ():
+            if not isinstance(e, dict) or 'name' not in e:
+                continue
+            k = _key(e)
+            prev = by.get(k)
+            if prev is None or _ts(e) >= _ts(prev):
+                by[k] = e
+    out = sorted(by.values(), key=lambda e: (-_score(e), str(e.get('name') or '')))
+    return out[:MAX_ENTRIES]
 
 
 def _read_store():
     """Read the board straight from the archon store (no cache involved).
 
     Returns (entries, revision, updated, ok). ok is False when the store could
-    not be read - the caller must never treat that as an empty board.
+    not be read - the caller must never treat that as an empty board. A missing
+    document is reported as ok=True with revision 0 (archon creates on rev 0).
     """
     r = _archon('get', DOC)
     if r is None or r.returncode != 0:
@@ -65,10 +124,14 @@ def _read_store():
     try:
         j = json.loads(r.stdout)
         value = j.get('value') or {}
+        if not isinstance(value, dict):
+            return [], 0, 0, False
         entries = value.get('entries', [])
-        revision = j.get('revision', 0)
-        updated = value.get('updated', 0)
-    except json.JSONDecodeError:
+        if not isinstance(entries, list):
+            return [], 0, 0, False
+        revision = int(j.get('revision', 0) or 0)
+        updated = int(value.get('updated', 0) or 0)
+    except (json.JSONDecodeError, TypeError, ValueError):
         return [], 0, 0, False
     return entries, revision, updated, True
 
@@ -76,116 +139,153 @@ def _read_store():
 def load_board(force=False):
     """Return (entries, revision, updated_ms). Cached: the archon CLI costs ~6s.
 
-    A forced refresh only picks up a newer revision - it never replaces the
-    in-memory entries with an older snapshot, so a background write cannot
-    roll the board back.
+    A failed store read never locks the cache: the next call retries the store.
+    A merge is always performed so journalled / in-memory scores are never lost.
     """
     global _board
     with _lock:
-        if _board is not None and not force:
-            return _board['entries'], _board['revision'], _board['updated']
-    entries, revision, updated, ok = _read_store()
-    with _lock:
-        if _board is None:
-            if not ok:
-                # the store was unreachable: fall back to the journal, never to an empty board
-                _board = {'entries': _read_wal(), 'revision': 0, 'updated': 0}
+        if _board is not None and _board.get('store_loaded') and not force:
+            return list(_board['entries']), _board['revision'], _board['updated']
+    with _load_lock:
+        with _lock:
+            if _board is not None and _board.get('store_loaded') and not force:
+                return list(_board['entries']), _board['revision'], _board['updated']
+        entries, revision, updated, ok = _read_store()
+        wal = _read_wal()
+        with _lock:
+            if _board is None:
+                _board = {'entries': [], 'revision': 0, 'updated': 0, 'store_loaded': False}
+            if ok:
+                _board['entries'] = _merge_entries(entries, _board['entries'], wal)
+                _board['revision'] = revision
+                _board['updated'] = max(_board.get('updated') or 0, updated or 0)
+                _board['store_loaded'] = True
             else:
-                _board = {'entries': entries, 'revision': revision, 'updated': updated}
-        elif ok:
-            _board['revision'] = revision
-        # the journal always wins for anything the store has not confirmed yet
-        merged = _merge_wal(_board['entries'])
-        if merged:
-            _board['entries'] = merged
-        return _board['entries'], _board['revision'], _board['updated']
+                _board['entries'] = _merge_entries(_board['entries'], wal)
+            return list(_board['entries']), _board['revision'], _board['updated']
 
 
 def add_entry(entry):
     """Insert a score into the in-memory board and return (entries, updated)."""
-    global _board
+    global _board, _board_seq
     now = int(time.time() * 1000)
     load_board()          # make sure the cache holds the stored board first
+    _append_wal(entry)    # durable before we acknowledge the post
     with _lock:
-        entries = list(_board['entries']) if _board else []
-        entries = [e for e in entries
-                   if not (e.get('name') == entry.get('name') and e.get('score') == entry.get('score'))]
-        entries.append(entry)
-        entries.sort(key=lambda e: -e.get('score', 0))
-        entries = entries[:MAX_ENTRIES]
-        _board = {'entries': entries,
-                  'revision': _board['revision'] if _board else 0,
-                  'updated': now}
-    return entries, now
+        if _board is None:
+            _board = {'entries': [], 'revision': 0, 'updated': 0, 'store_loaded': False}
+        entries = _merge_entries(_board['entries'], [entry])
+        _board['entries'] = entries
+        _board['updated'] = now
+        _board_seq += 1
+        return list(entries), now
 
 
-def save_board(entries):
-    """Write the board to the archon store (slow - call from a worker thread)."""
+def save_board():
+    """Persist the CURRENT board to archon, mirror it and publish it.
+
+    Must be called from a worker thread. The board is snapshotted and merged
+    inside _persist_lock, so concurrent workers can never overwrite newer
+    scores with an older snapshot.
+    """
+    global _board_seq, _pending
+    persisted = False
     with _persist_lock:
+        with _lock:
+            if _board is None:
+                return False
+            current = list(_board['entries'])
+            updated = _board['updated']
         for _attempt in range(3):
-            _e, rev, _u, ok = _read_store()
+            stored, rev, _stored_updated, ok = _read_store()
             if not ok:
                 time.sleep(0.5)
                 continue
-            payload = {'entries': entries[:MAX_ENTRIES], 'updated': int(time.time() * 1000)}
+            wal_snapshot = _read_wal()
+            with _lock:
+                latest = list(_board['entries']) if _board else current
+                latest_seq = _board_seq
+                latest_updated = _board['updated'] if _board else updated
+            payload_entries = _merge_entries(stored, latest, wal_snapshot)
+            payload = {'entries': payload_entries,
+                       'updated': max(int(time.time() * 1000), latest_updated or 0)}
             r = _archon('put', DOC, '--if-revision', str(rev), stdin=json.dumps(payload))
             if r is not None and r.returncode == 0:
                 with _lock:
                     if _board is not None:
                         _board['revision'] = rev + 1
-                        _board['updated'] = payload['updated']
-                _trim_wal(payload['entries'])
-                return True
+                        _board['updated'] = max(_board['updated'] or 0, payload['updated'])
+                        # the store may hold scores this process has not seen yet
+                        # (e.g. after a transient startup read failure): merge them in
+                        _board['entries'] = _merge_entries(payload_entries, _board['entries'])
+                        _board['store_loaded'] = True
+                _trim_wal(wal_snapshot)
+                write_mirror(payload_entries, payload['updated'])
+                with _lock:
+                    # only clear the pending flag if no newer post arrived
+                    _pending = _board_seq != latest_seq
+                persisted = True
+                break
             time.sleep(0.3)
-    return False
+        if not persisted:
+            with _lock:
+                latest = list(_board['entries']) if _board else current
+                latest_updated = _board['updated'] if _board else updated
+                _pending = True
+            # keep the static mirror current even while the store is unavailable
+            write_mirror(latest, latest_updated)
+            return False
+    # git add/commit/push can take up to ~2 minutes: never hold the persist lock
+    threading.Thread(target=_commit_worker, daemon=True).start()
+    return True
 
 
 def _read_wal():
     """Entries journalled locally but not yet confirmed in the store."""
+    with _wal_lock:
+        try:
+            text = WAL.read_text()
+        except OSError:
+            return []
     out = []
-    try:
-        for line in WAL.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-                if isinstance(e, dict) and 'name' in e:
-                    out.append(e)
-            except json.JSONDecodeError:
-                continue
-    except OSError:
-        pass
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+            if isinstance(e, dict) and 'name' in e:
+                out.append(e)
+        except json.JSONDecodeError:
+            continue
     return out
 
 
 def _append_wal(entry):
-    try:
-        with WAL.open('a') as f:
-            f.write(json.dumps(entry) + '\n')
-    except OSError:
-        pass
+    with _wal_lock:
+        try:
+            with WAL.open('a') as f:
+                f.write(json.dumps(entry) + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass
 
 
-def _merge_wal(stored):
-    """Merge journalled entries into the board (they are not in the store yet)."""
-    have = {(e.get('name'), e.get('score'), e.get('ts')) for e in stored}
-    merged = list(stored)
-    for e in _read_wal():
-        key = (e.get('name'), e.get('score'), e.get('ts'))
-        if key not in have:
-            have.add(key)
-            merged.append(e)
-    merged.sort(key=lambda e: -e.get('score', 0))
-    return merged[:MAX_ENTRIES]
-
-
-def _trim_wal(stored):
-    """Drop journalled entries that are now safely in the store."""
-    try:
-        lines = WAL.read_text().splitlines()
+def _trim_wal(snapshot):
+    """Drop exactly the journalled lines that were snapshotted before a
+    successful PUT (atomic). Lines appended during the PUT stay for the next
+    save; scores that fell outside the top-50 are dropped too, so the journal
+    cannot grow without bound."""
+    ids = {_wal_id(e) for e in (snapshot or [])}
+    if not ids:
+        return
+    with _wal_lock:
+        try:
+            lines = WAL.read_text().splitlines()
+        except OSError:
+            return
         keep = []
-        stored_keys = {(e.get('name'), e.get('score'), e.get('ts')) for e in stored}
         for line in lines:
             line = line.strip()
             if not line:
@@ -194,11 +294,28 @@ def _trim_wal(stored):
                 e = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if (e.get('name'), e.get('score'), e.get('ts')) not in stored_keys:
+            if not isinstance(e, dict) or _wal_id(e) not in ids:
                 keep.append(line)
-        WAL.write_text('\n'.join(keep) + ('\n' if keep else ''))
-    except OSError:
-        pass
+        try:
+            _atomic_write(WAL, '\n'.join(keep) + ('\n' if keep else ''))
+        except OSError:
+            pass
+
+
+def _atomic_write(path, text):
+    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def tunnel_endpoint():
@@ -216,56 +333,60 @@ def write_mirror(entries, updated):
     if DOC != 'leaderboard':
         return                      # never publish a test document
     doc = {'endpoint': tunnel_endpoint(), 'updated': updated, 'entries': entries[:MAX_ENTRIES]}
-    p = ROOT / 'leaderboard.json'
-    tmp = p.with_suffix('.json.tmp')
-    tmp.write_text(json.dumps(doc, indent=2) + '\n')
-    tmp.replace(p)      # atomic
+    try:
+        _atomic_write(ROOT / 'leaderboard.json', json.dumps(doc, indent=2) + '\n')
+    except OSError:
+        pass
 
 
 _last_commit = 0.0
-_pending = None          # entries that still have to reach the archon store
 
 
 def _persist_retry_worker():
     """Retry a write that could not reach the store (locked, slow, ...)."""
-    global _pending
     while True:
         time.sleep(20)
         with _lock:
             pending = _pending
-        if pending is None:
+        if not pending:
             continue
-        if save_board(pending):
-            with _lock:
-                if _pending is not None and _pending == pending:
-                    _pending = None
+        save_board()
+
+
+_persist_event = threading.Event()
+
+
+def _persist_loop():
+    """Single coalescing persist worker: many concurrent posts collapse into
+    one or two saves instead of unbounded parallel Archon writes."""
+    while True:
+        _persist_event.wait()
+        _persist_event.clear()
+        while True:
+            save_board()
+            if not _persist_event.is_set():
+                break
 
 
 def _start_retry_worker():
-    t = threading.Thread(target=_persist_retry_worker, daemon=True)
-    t.start()
+    threading.Thread(target=_persist_retry_worker, daemon=True).start()
+    threading.Thread(target=_persist_loop, daemon=True).start()
 
 
-def _persist_worker(entries, updated):
-    """Push the board into the archon store, mirror it and publish it.
-
-    Always persists the CURRENT board (never the snapshot it was handed) so
-    concurrent posts cannot overwrite each other.
-    """
-    global _pending
-    with _lock:
-        current = list(_board['entries']) if _board else list(entries)
-    if not save_board(current):
-        with _lock:
-            _pending = current
-    else:
-        with _lock:
-            _pending = None
-    write_mirror(current, updated)
-    _commit_worker(current, updated)
+def _persist_worker(entries=None, updated=None):
+    """Request a coalesced background persist after an accepted POST."""
+    _persist_event.set()
 
 
-def _commit_worker(entries, updated):
+def _startup_sync():
+    """Load the store first, then replay any journalled scores. Never the reverse:
+    replaying the journal before loading the store would overwrite the board."""
+    load_board()
+    if _read_wal():
+        save_board()
+
+
+def _commit_worker():
     """Push the mirrored board to the repository, at most every few minutes."""
     global _last_commit
     if DOC != 'leaderboard':
@@ -289,7 +410,22 @@ def _commit_worker(entries, updated):
         pass
 
 
-class Handler(http.server.SimpleHTTPRequestHandler):
+# Explicit static allowlist: unlike SimpleHTTPRequestHandler this never serves
+# .git/, serve.py, journals, or anything else in the repository.
+STATIC = {
+    '/': ('index.html', 'text/html; charset=utf-8'),
+    '/index.html': ('index.html', 'text/html; charset=utf-8'),
+    '/game.html': ('index.html', 'text/html; charset=utf-8'),
+    '/midnight-run.html': ('index.html', 'text/html; charset=utf-8'),
+    '/landing.html': ('landing.html', 'text/html; charset=utf-8'),
+    '/README.md': ('README.md', 'text/markdown; charset=utf-8'),
+    '/HANDOFF.md': ('HANDOFF.md', 'text/markdown; charset=utf-8'),
+    '/CHANGELOG.md': ('CHANGELOG.md', 'text/markdown; charset=utf-8'),
+    '/docs/screenshot.jpg': ('docs/screenshot.jpg', 'image/jpeg'),
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
     server_version = 'MIDNIGHTRUN'
 
     def end_headers(self):
@@ -312,6 +448,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_static(self, rel, ctype):
+        try:
+            data = (ROOT / rel).read_bytes()
+        except OSError:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _board_doc(self):
         try:
             entries, _rev, updated = load_board()
@@ -333,45 +480,63 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path in ('/leaderboard.json', '/api/leaderboard'):
             return self._json(self._board_doc())
-        return super().do_GET()
+        if path in STATIC:
+            rel, ctype = STATIC[path]
+            return self._serve_static(rel, ctype)
+        return self.send_error(404)
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         if path != '/api/leaderboard':
             return self.send_error(404)
         try:
-            n = int(self.headers.get('Content-Length', 0))
-            data = json.loads(self.rfile.read(n) or b'{}')
+            n = int(self.headers.get('Content-Length', ''))
+        except (TypeError, ValueError):
+            return self._json({'ok': False, 'error': 'bad length'}, 400)
+        if n <= 0 or n > MAX_BODY:
+            return self._json({'ok': False, 'error': 'bad length'}, 413 if n > MAX_BODY else 400)
+        try:
+            data = json.loads(self.rfile.read(n))
         except Exception:
             return self._json({'ok': False, 'error': 'bad json'}, 400)
-        try:
-            name = str(data.get('name', 'ANON'))[:12].upper() or 'ANON'
-            score = int(data.get('score', 0))
-            dist = int(data.get('dist', 0))
-        except Exception:
+        if not isinstance(data, dict):
+            return self._json({'ok': False, 'error': 'bad json'}, 400)
+        raw_name = data.get('name', '')
+        raw_name = raw_name if isinstance(raw_name, str) else ''
+        name = re.sub(r'[^A-Z0-9 _-]', '', raw_name.upper()).strip()[:12] or 'ANON'
+        raw_score = data.get('score', 0)
+        raw_dist = data.get('dist', 0)
+        if isinstance(raw_score, bool) or isinstance(raw_dist, bool):
             return self._json({'ok': False, 'error': 'bad fields'}, 400)
-        if score < 0 or dist < 0:
+        try:
+            score = int(raw_score)
+            dist = int(raw_dist)
+        except (TypeError, ValueError, OverflowError):
+            return self._json({'ok': False, 'error': 'bad fields'}, 400)
+        if score < 0 or dist < 0 or score > 10**9 or dist > 10**9:
             return self._json({'ok': False, 'error': 'bad values'}, 400)
+        raw_city = data.get('city', '')
+        raw_skin = data.get('skin', '')
+        city = raw_city.strip().lower() if isinstance(raw_city, str) else ''
+        skin = raw_skin.strip().lower() if isinstance(raw_skin, str) else ''
+        city = city if city in VALID_CITIES else ''
+        skin = skin if skin in VALID_SKINS else ''
         entry = {'name': name, 'score': score, 'dist': dist,
-                 'city': str(data.get('city', ''))[:16],
-                 'skin': str(data.get('skin', ''))[:16],
-                 'ts': int(time.time() * 1000)}
+                 'city': city, 'skin': skin, 'ts': int(time.time() * 1000)}
         entries, now = add_entry(entry)
-        _append_wal(entry)
         # the archon write and the git publish are slow: do them in the background
-        threading.Thread(target=_persist_worker, args=(entries, now), daemon=True).start()
+        _persist_worker()
         return self._json({'ok': True, 'entries': entries, 'updated': now})
 
 
 def main():
     port = int(os.environ.get('PORT', '8090'))
     _start_retry_worker()
-    # replay anything the journal still holds (a restart may have interrupted a write)
-    pending = _read_wal()
-    if pending:
-        threading.Thread(target=_persist_worker, args=(pending, int(time.time() * 1000)), daemon=True).start()
+    # Load the store and replay the journal in the background (store first!).
+    threading.Thread(target=_startup_sync, daemon=True).start()
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.ThreadingTCPServer(('0.0.0.0', port), Handler) as httpd:
+        httpd.daemon_threads = True
         print(f'MIDNIGHT RUN serving {ROOT} on http://0.0.0.0:{port}', flush=True)
         httpd.serve_forever()
 

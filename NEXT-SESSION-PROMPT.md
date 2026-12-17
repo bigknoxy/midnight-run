@@ -19,8 +19,8 @@ deploy if it fails. Live at <https://bigknoxy.github.io/midnight-run/> (landing)
 Your job, in priority order:
 
 1. **Run an independent review with `agy` and the neon model, then act on every BLOCKER and MAJOR.**
-   Two previous rounds each found real bugs (4 blockers, then 3 more), so treat this as mandatory
-   before calling the feature work finished:
+   Three previous rounds each found real bugs (4 blockers, then 3, then 3), so treat this as
+   mandatory before calling the feature work finished:
    ```bash
    cd /root/code/midnight-run
    agy --model gemini-4-neon-high --dangerously-skip-permissions \

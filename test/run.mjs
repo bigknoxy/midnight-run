@@ -8,7 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { launch } from './harness.mjs';
-import { suite } from './suite.mjs';
+import { suite, mobileSuite, landscapeSuite, shortSuite } from './suite.mjs';
 
 const ROOT = process.cwd().endsWith('/test') ? process.cwd().replace(/\/test$/, '') : process.cwd();
 const GAME_URL = 'file://' + ROOT + '/index.html';
@@ -48,7 +48,6 @@ head('Browser suite');
 // ---------- 3. phone-sized viewport ----------
 head('Phone viewport (412x689)');
 {
-  const { suite: mobileSuite } = await import('./suite.mjs');
   const phone = await launch({ width: 412, height: 689, mobile: true });
   try {
     for (const t of mobileSuite) {
@@ -63,6 +62,44 @@ head('Phone viewport (412x689)');
   } finally { await phone.close(); }
 }
 
+// ---------- 3b. mobile landscape + short portrait ----------
+async function runViewport(label, opts, tests) {
+  head(label);
+  const page = await launch(opts);
+  try {
+    for (const t of tests) {
+      try {
+        try { await page.evaluate('localStorage.clear()'); } catch (e) { /* ignore */ }
+        page.clearLogs();
+        await page.goto(GAME_URL, 900);
+        await t.run(page);
+        ok(t.name);
+      } catch (e) { bad(t.name, e); }
+    }
+  } finally { await page.close(); }
+}
+await runViewport('Phone landscape (844x390)', { width: 844, height: 390, mobile: true }, landscapeSuite);
+await runViewport('Short phone portrait (375x560)', { width: 375, height: 560, mobile: true }, shortSuite);
+
+// ---------- 3c. WebGL unavailable ----------
+head('WebGL unavailable');
+{
+  const page = await launch({ width: 640, height: 360, flags: ['--disable-webgl', '--disable-webgl2', '--disable-3d-apis'] });
+  try {
+    await page.goto(GAME_URL, 500);
+    const r = await page.evaluate(`(function(){
+      return {ready:window.__ready===true, boot:document.getElementById('boot').textContent,
+              frames:window.__frames||0, err:window.__err||null};
+    })()`);
+    const errs = page.errors().filter(e => !/favicon|ERR_|WebGL/i.test(e.text));
+    if (r.ready && /WEBGL UNAVAILABLE/i.test(r.boot) && r.frames === 0 && !r.err && errs.length === 0) {
+      ok('shows a message and halts cleanly when WebGL is unavailable');
+    } else {
+      bad('shows a message and halts cleanly when WebGL is unavailable', new Error(JSON.stringify({ r, errs })));
+    }
+  } finally { await page.close(); }
+}
+
 // ---------- 4. optional: leaderboard service ----------
 if (process.argv.includes('--api')) {
   head('Leaderboard service');
@@ -70,6 +107,7 @@ if (process.argv.includes('--api')) {
   if (!api.available()) {
     console.log('  \x1b[33mSKIP\x1b[0m leaderboard service (archon CLI not available here)');
   } else {
+  api.cleanup();
   let svc = null;
   const restart = async () => {
     if (svc) svc.stop();

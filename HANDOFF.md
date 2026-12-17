@@ -15,7 +15,9 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 * **How it is verified**: `node test/run.mjs` drives the real game in headless Chrome; CI runs it and
   **blocks the deploy if it fails**. `agy --model gemini-4-neon-high` is used as an independent reviewer.
 * **Right now**: the game, the CI, the Pages deploy, the releases, the versioning and the leaderboard
-  service all work. **Three test failures remain open** (§4) — none of them are known player-visible bugs.
+  service all work. The full suite is green: **40 passed, 0 failed** (desktop + phone + landscape +
+  short-portrait + WebGL-unavailable + leaderboard service). Four independent `agy` review rounds
+  have been run and every BLOCKER/MAJOR fixed.
 
 ---
 
@@ -34,15 +36,30 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 | Releases | v1.0.0 … v1.0.3, each with `index.html` attached |
 
 ### Open
-**Nothing known.** The full suite is green: **56 passed, 0 failed**
-(`node test/run.mjs --api` — browser suite + phone viewport + leaderboard service).
-Two bugs were found and fixed in the last stretch:
-* the journal was only merged when the archon read *failed*, so a score acknowledged just before a
-  restart could be dropped — `_merge_wal()` now merges it on every load;
-* the `resetting the save` test clicked Pause while the **crash** screen was up, where pausing is
-  correctly refused — the test now starts a fresh run first.
+**Nothing known.** The full suite is green: **40 passed, 0 failed**
+(`node test/run.mjs --api` — static + 25 desktop tests + 2 phone + landscape + short-portrait +
+WebGL-unavailable + 9 leaderboard-service tests). Reviewer rounds 3 and 4 (this stretch) found and
+all fixes are landed:
+* **Leaderboard service**: WAL is scoped per `LEADERBOARD_DOC`; startup loads Archon *before*
+  replaying the WAL; `save_board()` merges store + latest + journal under `_persist_lock` and
+  refreshes the in-memory board from the merge; transient store failures never lock the cache;
+  WAL trimming removes exactly the snapshotted journal lines (out-of-top-50 entries are dropped);
+  persist work is coalesced through one worker; git commit/push runs off the request lock path;
+  the HTTP server uses an explicit static allowlist (no `.git/`, `serve.py`, journals) and
+  validates/bounds POST bodies and sanitises names/city/skin; duplicate `(name, score)` rows collapse.
+* **Game**: geometry emitters are bounds-guarded and `batchToMesh` drops out-of-range triangles;
+  glow strips are baked per chunk/city into a static batch; attrib locations/offsets are cached and
+  a global attribute mask disables unused slots; nitro uses hysteresis and an audio edge trigger;
+  touch inputs use a pointer map with window/lost-capture cleanup and are cleared on pause/crash/
+  start/menu; WebGL-unavailable shows a fatal message and halts cleanly; safe-area/landscape/short-
+  portrait CSS no longer overlaps; leaderboard POST prefers same-origin then falls back to the
+  published endpoint, with timeouts and honest refresh toasts.
+* **Tests**: `mobileSuite` actually runs (the previous import aliased desktop `suite`), plus
+  landscape/short-portrait/WebGL-off sections; API tests delete the WAL and restart to prove
+  Archon persistence; reset-confirmation, city-rebuild, paused-hotkeys and touch-release
+  assertions are now real.
 
-The suite takes **8–12 min** on this host; the CI runner does it in ~2 min.
+The suite takes **≈7 min** on this host; the CI runner does it in ~2 min.
 
 ---
 
@@ -57,7 +74,7 @@ leaderboard.wal.jsonl write-ahead journal (git-ignored)
 tools/validate.py     static validation: parses, proves self-containment, checks runtime hooks
 test/harness.mjs      reusable headless-Chrome (DevTools Protocol) harness
 test/suite.mjs        behavioural suite — drives the real game
-test/mobile-suite.mjs phone-viewport suite (exported from suite.mjs as `mobileSuite`)
+test/mobile-suite.mjs phone/landscape/short suites (exported from suite.mjs)
 test/api-suite.mjs    leaderboard service suite (needs the archon CLI)
 test/run.mjs          runner: static checks + browser suite + phone viewport (+ `--api`)
 test/smoke.mjs        quick smoke test
@@ -101,7 +118,7 @@ agy --model gemini-4-neon-high --dangerously-skip-permissions \
     --add-dir /root/code/midnight-run --print="$(cat /tmp/review_prompt.txt)"
 ```
 Ask for a **BLOCKER / MAJOR / MINOR** review with `file:line` evidence and a SHIP / DO NOT SHIP verdict.
-Two rounds have already been run this way; the findings in round 1 and round 2 are all fixed.
+Four rounds have been run this way; all BLOCKER/MAJOR findings from every round are fixed.
 Save the prompt to a file first so it can be re-run verbatim.
 
 ### Deploy
@@ -166,14 +183,16 @@ nohup /usr/local/bin/cloudflared tunnel --url http://localhost:8090 > /tmp/cloud
 
 ## 5. Next steps (in priority order)
 
-1. **Re-run the `agy` review** on the current tree — two previous rounds each found real bugs
-   (4 blockers, then 3 more), so treat another round as mandatory before calling the feature work done.
-2. **Verify on a real phone**: open the live URL, check the pause button, the settings panel, the unit
-   toggle, a skin/city unlock and a leaderboard submission from a second device.
-3. **Play it on a desktop** as well — so far everything has been verified headless.
-4. Optional polish: the HUD "Best" readout says metres only; the leaderboard has no device/region label;
-   the landing page does not mention the touch controls; `?debug=1` is developer-facing and could be
-   documented better.
+1. **Verify on a real phone**: open the live URL (or the tunnel URL in `TUNNEL_URL.txt`), check the
+   pause button, the settings panel, the unit toggle, a skin/city unlock and a leaderboard submission
+   from a second device. Headless phone/landscape/short-portrait suites and real CDP pointer clicks
+   are green, but no physical device has been used yet.
+2. **Play it on a desktop** briefly as well.
+3. Optional polish: HUD "Best" is metres-only; the leaderboard has no device/region label;
+   `?debug=1` is developer-facing.
+* Note: the live Archon `leaderboard` document was already empty when this stretch began (an earlier
+  startup-WAL overwrite); it could not be recovered. The current code cannot repeat it, and the
+  polluted test entries were removed from the local WAL.
 
 ---
 

@@ -15,14 +15,15 @@ export const CHROME_FLAGS = [
   '--run-all-compositor-stages-before-draw', '--disable-gpu-vsync'
 ];
 
-export async function launch({ width = 1024, height = 576, mobile = false, port } = {}) {
+let launchCounter = 0;
+export async function launch({ width = 1024, height = 576, mobile = false, port, flags = [] } = {}) {
   if (typeof WebSocket === 'undefined') {
     throw new Error('global WebSocket is required (Node >= 22.4)');
   }
-  port = port || (9400 + (process.pid % 400));
+  port = port || (9400 + ((process.pid + launchCounter++) % 400));
   const profile = `/tmp/cdp-profile-${process.pid}-${Date.now()}`;
   const chrome = spawn('google-chrome', [
-    ...CHROME_FLAGS,
+    ...CHROME_FLAGS, ...flags,
     `--remote-debugging-port=${port}`,
     `--window-size=${width},${height}`,
     `--user-data-dir=${profile}`,
@@ -127,8 +128,17 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
       return r.result && r.result.result ? r.result.result.value : undefined;
     },
     async key(code, down) {
-      const map = { KeyW: ['w', 87], KeyA: ['a', 65], KeyS: ['s', 83], KeyD: ['d', 68], Space: [' ', 32] };
-      const [k, code_] = map[code] || [code, 0];
+      const map = {
+        KeyW: ['w', 87], KeyA: ['a', 65], KeyS: ['s', 83], KeyD: ['d', 68], Space: [' ', 32],
+        KeyP: ['p', 80], KeyR: ['r', 82], KeyC: ['c', 67], KeyM: ['m', 77],
+        Enter: ['Enter', 13], Escape: ['Escape', 27],
+        ArrowUp: ['ArrowUp', 38], ArrowDown: ['ArrowDown', 40], ArrowLeft: ['ArrowLeft', 37], ArrowRight: ['ArrowRight', 39]
+      };
+      let k, code_;
+      if (map[code]) { [k, code_] = map[code]; }
+      else if (/^Key[A-Z]$/.test(code)) { k = code.slice(3).toLowerCase(); code_ = code.charCodeAt(3); }
+      else if (/^Digit[0-9]$/.test(code)) { k = code.slice(5); code_ = code.charCodeAt(5); }
+      else { k = code; code_ = 0; }
       await send('Input.dispatchKeyEvent', {
         type: down ? 'keyDown' : 'keyUp', key: k, code, windowsVirtualKeyCode: code_, nativeVirtualKeyCode: code_
       });

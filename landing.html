@@ -20,7 +20,8 @@
   #scan{position:fixed;inset:0;z-index:2;pointer-events:none;opacity:.30;mix-blend-mode:overlay;
     background:repeating-linear-gradient(to bottom,rgba(255,255,255,.055) 0 1px,transparent 1px 3px)}
   .wrap{position:relative;z-index:3;max-width:1080px;margin:0 auto;padding:0 6vw}
-  header{display:flex;align-items:center;justify-content:space-between;padding:28px 0}
+  header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 0;padding:28px 0}
+  nav{display:flex;flex-wrap:wrap;gap:8px 0}
   .mark{font-size:12px;letter-spacing:.34em;color:var(--dim)}
   nav a{font-size:11px;letter-spacing:.28em;text-decoration:none;color:var(--dim);margin-left:26px}
   nav a:hover{color:var(--cyan)}
@@ -90,7 +91,7 @@
         elevation, chunk-streamed skyscrapers, segmented neon signage, streetlights, overhead gantries
         and tunnels — with traffic that thickens the further you get.</p></div>
       <div class="card"><h3>Physics you can feel</h3><p>Grip-based drift with real slip angle, body lean,
-        tyre smoke and a six-speed gearbox. Nitro narrows the field of view and lights the exhausts.</p></div>
+        tyre smoke and a six-speed gearbox. Nitro widens the field of view and lights the exhausts.</p></div>
       <div class="card"><h3>Everything synthesised</h3><p>Engine, gear changes, tyre squeal, wind, impacts and
         an ambient synthwave score — all generated live with the Web Audio API. No audio files.</p></div>
       <div class="card"><h3>One file, offline</h3><p>The whole game is a single HTML document. Save it, open
@@ -114,6 +115,9 @@
       <div><b>M</b>Mute</div>
       <div><b>R</b>Restart</div>
     </div>
+    <p style="margin:18px 0 0;font-size:11px;letter-spacing:.18em;color:rgba(190,215,255,.55)">
+      On a phone or tablet, on-screen steer, throttle, brake and nitrous pads appear while driving.
+    </p>
   </section>
 
   <section id="shot">

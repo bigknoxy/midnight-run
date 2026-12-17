@@ -409,13 +409,16 @@ export const suite = [
         pauseBtn.click();
         document.querySelector('[data-act="settings"]').click();
         document.querySelector('[data-act="reset"]').click();   // first click arms it
-        const armed=document.getElementById('panelCard').textContent.indexOf('RESET')>=0;
+        const armed=document.getElementById('panelCard').textContent.indexOf('CONFIRM RESET')>=0;
+        const midScores=SAVE.scores.length;
         document.querySelector('[data-act="reset"]').click();   // second click wipes
         const after={scores:SAVE.scores.length,best:SAVE.best.dist,tag:document.getElementById('best').textContent,
                      totals:SAVE.totals.dist, stored:JSON.parse(localStorage.getItem('mr.save.v2')||'{}')};
-        return {before:before,after:after,armed:armed};
+        return {before:before,after:after,armed:armed,midScores:midScores};
       })()`);
       assert(r.before.scores > 0, 'no run was recorded to begin with');
+      assert(r.armed, 'the first reset click did not ask for confirmation');
+      assert(r.midScores === r.before.scores, 'the first reset click already wiped the save');
       assert(r.after.scores === 0, 'scores survived the reset');
       assert(r.after.best === 0, 'the best distance survived the reset');
       assert(r.after.totals === 0, 'the totals survived the reset');
@@ -432,14 +435,17 @@ export const suite = [
         document.querySelector('[data-act="settings"]').click();
         const beforeSigns=world.signs.length;
         const beforeCity=SAVE.city;
+        const beforeFog=FOG_COL.slice();
         const target=(beforeCity+1)%CITIES.length;
         document.querySelectorAll('[data-act="city"]')[target].click();
         return {beforeCity:beforeCity, city:SAVE.city, target:target,
-                signs:world.signs.length, fog:FOG_COL.slice(),
+                signs:world.signs.length, fog:FOG_COL.slice(), beforeFog:beforeFog,
                 chunk:builtChunk, chunkZ:Math.floor(G.car.z/CHUNK)};
       })()`);
       assert(r.city === r.target, 'the city was not applied');
       assert(r.chunk === r.chunkZ, 'the visible chunks were not rebuilt');
+      assert(String(r.fog) !== String(r.beforeFog), 'the city palette did not change');
+      assert(r.signs > 0, 'the city rebuild left no neon signs');
     }
   },
   {
@@ -461,16 +467,20 @@ export const suite = [
     name: 'hotkeys do not fire while a panel is open',
     async run(p) {
       const r = await p.evaluate(`(function(){
-        window.__start();
+        window.__start(); window.__key('KeyW',true);
+        for(let i=0;i<60;i++) update(1/60);
+        window.__key('KeyW',false);
         document.getElementById('btnPause').click();
-        const cam0=G.camMode, muted0=SAVE.muted;
+        const cam0=G.camMode, muted0=SAVE.muted, dist0=G.dist;
         const ev=(code)=>window.dispatchEvent(new KeyboardEvent('keydown',{code:code,bubbles:true}));
         ev('KeyC'); ev('KeyM'); ev('KeyR'); ev('Enter');
-        return {cam:G.camMode,cam0:cam0,muted:SAVE.muted,muted0:muted0,
+        for(let i=0;i<20;i++) frame(1/60);
+        return {cam:G.camMode,cam0:cam0,muted:SAVE.muted,muted0:muted0,dist:G.dist,dist0:dist0,
                 panel:document.getElementById('panel').classList.contains('on'),state:G.state};
       })()`);
       assert(r.cam === r.cam0, 'the camera cycled while a panel was open');
       assert(r.muted === r.muted0, 'the audio toggled while a panel was open');
+      assert(r.dist === r.dist0, 'a hotkey reset the run while paused');
       assert(r.panel, 'the panel closed on a hotkey');
     }
   },
@@ -534,6 +544,30 @@ export const suite = [
       assert(r.speed > 20, 'throttle pad did not move the car');
       assert(r.up, 'throttle pad did not release');
     }
+  },
+  {
+    name: 'pausing or crashing clears held touch inputs',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        const gas=document.getElementById('tGas');
+        gas.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerId:7}));
+        const held=keys.KeyW===true;
+        document.getElementById('btnPause').click();       // pause must release held pads
+        const pausedClear=(keys.KeyW===false)&&!gas.classList.contains('act');
+        document.querySelector('[data-act="resume"]').click();
+        window.__start();
+        gas.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerId:8}));
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);                                        // crash must release too
+        return {held:held,pausedClear:pausedClear,state:G.state,crashClear:keys.KeyW===false,act:gas.classList.contains('act')};
+      })()`);
+      assert(r.held, 'touch throttle did not register');
+      assert(r.pausedClear, 'pausing left the touch throttle held');
+      assert(r.state === 'crash', 'the collision did not happen');
+      assert(r.crashClear && !r.act, 'crashing left the touch throttle held');
+    }
   }
 ];
 
@@ -546,12 +580,22 @@ export const mobileSuite = [
         function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
           return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
         function overlap(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
+        window.__start();
         const dial=box('dial'), topR=box('topR'), meters=box('meters'), topL=box('topL');
+        const nitro=box('tNitro'), gas=box('tGas'), left=box('tLeft');
         return {dialTop:topR, overlapDial:overlap(dial,topR), overlapMeters:overlap(meters,topL),
+                overlapDialTopL:overlap(dial,topL), overlapTopRNitro:overlap(topR,nitro),
+                overlapTopRGas:overlap(topR,gas), overlapDialNitro:overlap(dial,nitro),
+                overlapLeftMeters:overlap(left,meters),
                 vw:innerWidth, vh:innerHeight};
       })()`);
       assert(!r.overlapDial, 'the speedometer overlaps the score readout on a phone');
       assert(!r.overlapMeters, 'the nitrous meter overlaps the distance readout on a phone');
+      assert(!r.overlapDialTopL, 'the speedometer overlaps the distance readout on a phone');
+      assert(!r.overlapTopRNitro, 'the nitro pad overlaps the score readout on a phone');
+      assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout on a phone');
+      assert(!r.overlapDialNitro, 'the speedometer overlaps the nitro pad on a phone');
+      assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter on a phone');
     }
   },
   {
@@ -572,6 +616,67 @@ export const mobileSuite = [
       assert(r.playing === 'block', 'the touch pads are hidden while driving');
       assert(r.paused === 'none', 'the touch pads are visible while paused');
       assert(r.menu === 'none', 'the touch pads are visible back on the menu');
+    }
+  }
+];
+
+/* Landscape phone viewport. */
+export const landscapeSuite = [
+  {
+    name: 'landscape phone layout keeps the dial and touch pads apart',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
+          return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
+        function overlap(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
+        window.__start();
+        const dial=box('dial'), gas=box('tGas'), nitro=box('tNitro'), topR=box('topR'), brake=box('tBrake');
+        const topL=box('topL'), left=box('tLeft'), meters=box('meters');
+        const menu=document.getElementById('menu');
+        const menuOverflow=getComputedStyle(menu).overflowY;
+        return {overlapGas:overlap(dial,gas),overlapNitro:overlap(dial,nitro),
+                overlapTopR:overlap(dial,topR),overlapBrake:overlap(dial,brake),
+                overlapDialTopL:overlap(dial,topL),overlapDialLeft:overlap(dial,left),
+                overlapLeftMeters:overlap(left,meters),overlapTopRNitro:overlap(topR,nitro),
+                overlapTopRGas:overlap(topR,gas),
+                menuOverflow:menuOverflow,vw:innerWidth,vh:innerHeight};
+      })()`);
+      assert(!r.overlapGas, 'the dial overlaps the throttle pad in landscape');
+      assert(!r.overlapNitro, 'the dial overlaps the nitro pad in landscape');
+      assert(!r.overlapTopR, 'the dial overlaps the score readout in landscape');
+      assert(!r.overlapBrake, 'the dial overlaps the brake pad in landscape');
+      assert(!r.overlapDialTopL, 'the dial overlaps the distance readout in landscape');
+      assert(!r.overlapDialLeft, 'the dial overlaps the steer pad in landscape');
+      assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter in landscape');
+      assert(!r.overlapTopRNitro, 'the nitro pad overlaps the score readout in landscape');
+      assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout in landscape');
+      assert(r.menuOverflow === 'auto' || r.menuOverflow === 'scroll', 'the menu cannot scroll on a short screen');
+    }
+  }
+];
+
+/* Short portrait viewport (phone with the browser address bar visible). */
+export const shortSuite = [
+  {
+    name: 'short portrait phone layout keeps the meters clear of the distance readout',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
+          return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
+        function overlap(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
+        window.__start();
+        const meters=box('meters'), topL=box('topL'), dial=box('dial'), nitro=box('tNitro');
+        const left=box('tLeft'), topR=box('topR'), gas=box('tGas');
+        return {overlapTopL:overlap(meters,topL),overlapNitro:overlap(dial,nitro),
+                overlapTopRNitro:overlap(topR,nitro),overlapLeftMeters:overlap(left,meters),
+                overlapTopRGas:overlap(topR,gas),
+                vw:innerWidth,vh:innerHeight};
+      })()`);
+      assert(!r.overlapTopL, 'the nitrous meter overlaps the distance readout on a short phone');
+      assert(!r.overlapNitro, 'the dial overlaps the nitro pad on a short phone');
+      assert(!r.overlapTopRNitro, 'the nitro pad overlaps the score readout on a short phone');
+      assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout on a short phone');
+      assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter on a short phone');
     }
   }
 ];
