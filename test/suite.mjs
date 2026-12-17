@@ -555,12 +555,15 @@ export const suite = [
         function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
           return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
         function overlap(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
-        const pause=box('btnPause'), scores=box('btnScores'), topR=box('topR');
+        const pause=box('btnPause'), scores=box('btnScores'), photo=box('btnPhoto'), topR=box('topR'), topL=box('topL');
         return {overlapPause:overlap(pause,topR),overlapScores:overlap(scores,topR),
+                overlapPhoto:overlap(photo,topR),overlapPhotoL:overlap(photo,topL),
                 pause:pause,topR:topR};
       })()`);
       assert(!r.overlapPause, 'the pause button overlaps the score readout');
       assert(!r.overlapScores, 'the scores button overlaps the score readout');
+      assert(!r.overlapPhoto, 'the photo button overlaps the score readout');
+      assert(!r.overlapPhotoL, 'the photo button overlaps the distance readout');
     }
   },
   {
@@ -741,6 +744,291 @@ export const suite = [
     }
   },
   {
+    name: 'daily runs use a deterministic date seed and have a Daily board tab',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const today=utcDateStr();
+        startGame({daily:true});
+        const seq1=G.traffic.map(t=>t.z.toFixed(2)+','+t.lat).join('|');
+        const daily=G.daily, dailyMode=G.dailyMode;
+        startGame({daily:true});
+        const seq2=G.traffic.map(t=>t.z.toFixed(2)+','+t.lat).join('|');
+        G.dist=500; G.score=1234; G.bonus=0; G.trace=[[0,0,0],[0.1,1,0]];
+        const rec=recordRun();
+        const stored=(JSON.parse(localStorage.getItem('mr.save.v2')||'{}').scores||[])[0];
+        LB.entries=[{name:'TODAY',score:900,dist:100,city:'neo',skin:'noir',daily:today,ts:1},
+                    {name:'YESTERDAY',score:800,dist:100,city:'neo',skin:'noir',daily:'2000-01-01',ts:2}];
+        LB.ready=true; renderPanel('scores');
+        document.querySelector('[data-act="tab-daily"]').click();
+        const txt=document.getElementById('panelCard').textContent;
+        const rows=document.getElementById('panelCard').querySelectorAll('.tbl tbody tr').length;
+        document.querySelector('[data-act="close"]').click();
+        return {today,daily,dailyMode,seq1,seq2,recDaily:rec.daily,storedDaily:stored&&stored.daily,
+                hasToday:/TODAY/.test(txt),hasYesterday:/YESTERDAY/.test(txt),rows};
+      })()`);
+      assert(r.dailyMode && r.daily === r.today, 'daily run was not tagged with today UTC');
+      assert(r.seq1.length > 0 && r.seq1 === r.seq2, 'daily traffic seed is not deterministic');
+      eq(r.recDaily, r.today, 'recorded daily run missing date tag');
+      eq(r.storedDaily, r.today, 'daily date was not persisted');
+      assert(r.hasToday && !r.hasYesterday && r.rows === 1, 'Daily tab did not filter today only');
+    }
+  },
+  {
+    name: 'boost strips appear deterministically and boost once',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start(); update(1/60);
+        const gen=world.boosts.length;
+        const lanesOK=world.boosts.every(b=>LANES.indexOf(b.lat)>=0&&b.hit===false);
+        const c=G.car; c.speed=20; c.boost=50; G.bonus=0;
+        const B={z:c.z+1.0,lat:c.lat,hit:false}; world.boosts.push(B);
+        const speed0=c.speed, boost0=c.boost;
+        update(1/60);
+        const first={speed:c.speed,boost:c.boost,bonus:G.bonus,hit:B.hit};
+        update(1/60);
+        const second={speed:c.speed,boost:c.boost,bonus:G.bonus};
+        return {gen,lanesOK,speed0,boost0,first,second};
+      })()`);
+      assert(r.gen > 0, 'no boost strips were generated');
+      assert(r.lanesOK, 'boost strip was not placed on a lane');
+      assert(r.first.hit, 'boost strip did not trigger');
+      assert(r.first.speed > r.speed0, 'boost strip did not add speed');
+      assert(r.first.boost > r.boost0 + 10, 'boost strip did not refill nitrous');
+      assert(r.first.bonus >= r.speed0 * 0 + 150, 'boost strip bonus missing');
+      eq(r.second.bonus, r.first.bonus, 'boost strip triggered more than once');
+    }
+  },
+  {
+    name: 'missions complete, reward score and persist across saves',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const s0=sanitiseSave({best:{score:1}});
+        const oldOK=!!s0.missions&&typeof s0.missions==='object'&&Object.keys(s0.missions).length===0;
+        window.__start();
+        G.dist=1000; G.score=0; G.bonus=0; G.runStats={nearMisses:0,boostTime:0}; G.topSpeed=0;
+        checkMissions();
+        const commuter={done:!!SAVE.missions.commuter,bonus:G.bonus,
+          stored:(JSON.parse(localStorage.getItem('mr.save.v2')||'{}').missions||{}).commuter};
+        G.runStats.nearMisses=3; G.runStats.boostTime=2; G.topSpeed=50;
+        checkMissions();
+        const all=MISSIONS.every(m=>SAVE.missions[m.id]===true);
+        document.getElementById('btnPause').click();
+        const panel=document.getElementById('panelCard').textContent;
+        document.querySelector('[data-act="resume"]').click();
+        return {oldOK,commuter,all,panelHasCommuter:/COMMUTER/.test(panel),panelHasDone:/DONE/.test(panel)};
+      })()`);
+      assert(r.oldOK, 'old save without missions did not default cleanly');
+      assert(r.commuter.done, 'distance mission did not complete');
+      assert(r.commuter.bonus >= 250, 'mission reward bonus missing');
+      assert(r.commuter.stored, 'mission completion was not persisted');
+      assert(r.all, 'not all missions completed under the test conditions');
+      assert(r.panelHasCommuter && r.panelHasDone, 'pause panel does not show completed missions');
+    }
+  },
+  {
+    name: 'personal-best ghost is recorded, replaced only by faster runs and can be hidden',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start(); window.__key('KeyW',true);
+        for(let i=0;i<180;i++)update(1/60);
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const len1=SAVE.ghost?SAVE.ghost.length:0;
+        const ghostJSON1=JSON.stringify(SAVE.ghost);
+        const bestBefore=SAVE.best.score;
+        G.trace=[[0,0,0],[0.1,1,0]]; G.dist=0; G.score=0; recordRun();
+        const keptSlow=JSON.stringify(SAVE.ghost)===ghostJSON1;
+        G.trace=[[0,0,0],[0.1,99,1],[5,99,1]]; G.dist=100; G.score=bestBefore+500; recordRun();
+        const replaced=!!(SAVE.ghost&&SAVE.ghost[1]&&SAVE.ghost[1][1]===99);
+        startGame({daily:false});
+        for(let i=0;i<10;i++)update(1/60);
+        const validAfter=G.ghostValid, gz=G.ghostZ;
+        SAVE.showGhost=false; updateGhost();
+        const hidden=G.ghostValid===false;
+        SAVE.showGhost=true; updateGhost();
+        const back=G.ghostValid;
+        const corruptOK=sanitiseSave({ghost:[[0,0,0],[0.1,'x',0]]}).ghost===null;
+        return {len1,keptSlow,replaced,validAfter,gz,hidden,back,corruptOK};
+      })()`);
+      assert(r.len1 >= 2, 'run trace/ghost was not recorded');
+      assert(r.keptSlow, 'a slower run replaced the ghost');
+      assert(r.replaced, 'a faster run did not replace the ghost');
+      assert(r.validAfter && Number.isFinite(r.gz), 'ghost did not play back during the next run');
+      assert(r.hidden && r.back, 'ghost toggle did not hide/show playback');
+      assert(r.corruptOK, 'corrupt ghost data was not rejected');
+    }
+  },
+  {
+    name: 'offline leaderboard submissions queue once and flush when online',
+    async run(p) {
+      const r = await p.evaluate(`(async function(){
+        const origFetch=window.fetch;
+        try{
+          window.__start();
+          SAVE.name='QUEUE';
+          SAVE.scores=[{name:'QUEUE',score:100,dist:50,city:'neo',skin:'noir',ts:1}];
+          LB.endpoint='https://lb.test'; LB.ready=true; LB.entries=[];
+          let mode='fail'; const calls=[];
+          window.fetch=function(url){
+            calls.push(String(url));
+            if(mode==='fail')return Promise.reject(new Error('offline'));
+            return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve({ok:true,
+              entries:[{name:'QUEUE',score:100,dist:50,city:'neo',skin:'noir',ts:2}],updated:123})});
+          };
+          const ok1=await submitBest();
+          const pending1=(SAVE.pendingSubs||[]).length;
+          const stored1=(JSON.parse(localStorage.getItem('mr.save.v2')||'{}').pendingSubs||[]).length;
+          const ok2=await submitBest();
+          const pending2=(SAVE.pendingSubs||[]).length;
+          renderPanel('scores');
+          const queuedShown=/queued/.test(document.getElementById('panelCard').textContent);
+          mode='ok';
+          window.dispatchEvent(new Event('online'));
+          for(let i=0;i<60&&(SAVE.pendingSubs||[]).length;i++)await new Promise(r=>setTimeout(r,25));
+          return {ok1,ok2,pending1,pending2,stored1,queuedShown,
+                  pending3:(SAVE.pendingSubs||[]).length,lbEntries:LB.entries.length,calls:calls.length};
+        }finally{window.fetch=origFetch;}
+      })()`);
+      assert(!r.ok1 && !r.ok2, 'offline submission should report failure');
+      eq(r.pending1, 1, 'failed submission was not queued');
+      eq(r.stored1, 1, 'queued submission was not persisted');
+      eq(r.pending2, 1, 'submitting again duplicated the queued item');
+      assert(r.queuedShown, 'queued status is not shown in the leaderboard panel');
+      eq(r.pending3, 0, 'online retry did not clear the queue');
+      eq(r.lbEntries, 1, 'online retry did not update the board');
+    }
+  },
+  {
+    name: 'volume, mute and reduce-motion settings work and persist',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        const ready=audio.ready;
+        SAVE.muted=false; SAVE.volume=0.5; SAVE.musicVolume=0.25; applyAudioSettings();
+        const g1=audio.master&&audio.master.gain.value, gm=audio.musicGain&&audio.musicGain.gain.value;
+        SAVE.muted=true; applyAudioSettings(); const gMuted=audio.master&&audio.master.gain.value;
+        SAVE.muted=false; applyAudioSettings(); const g2=audio.master&&audio.master.gain.value;
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="settings"]').click();
+        const vol=document.getElementById('optVolume'); vol.value='40'; vol.dispatchEvent(new Event('input',{bubbles:true}));
+        const mus=document.getElementById('optMusic'); mus.value='30'; mus.dispatchEvent(new Event('input',{bubbles:true}));
+        const afterSliders={vol:SAVE.volume,mus:SAVE.musicVolume,master:audio.master.gain.value,music:audio.musicGain.gain.value};
+        document.querySelector('[data-act="motion"]').click();
+        const rm=SAVE.reduceMotion;
+        G.shake=1; cam.roll=0.2;
+        for(let i=0;i<120;i++)updateCamera(1/60);
+        const shake=cam.shakeX, roll=Math.abs(cam.roll);
+        const stored=JSON.parse(localStorage.getItem('mr.save.v2')||'{}');
+        const old=sanitiseSave({});
+        document.querySelector('[data-act="close"]').click();
+        return {ready,g1,gm,gMuted,g2,afterSliders,rm,shake,roll,
+                storedReduce:stored.reduceMotion,storedVol:stored.volume,oldRM:old.reduceMotion,oldVol:old.volume};
+      })()`);
+      assert(r.ready, 'audio did not initialise');
+      assert(Math.abs(r.g1 - 0.5) < 0.01, 'master volume did not apply: ' + r.g1);
+      assert(Math.abs(r.gm - 0.25) < 0.01, 'music volume did not apply: ' + r.gm);
+      assert(r.gMuted === 0 && Math.abs(r.g2 - 0.5) < 0.01, 'mute did not zero and restore master gain');
+      assert(Math.abs(r.afterSliders.vol - 0.4) < 0.01 && Math.abs(r.afterSliders.mus - 0.3) < 0.01, 'volume sliders did not update the save');
+      assert(Math.abs(r.afterSliders.master - 0.4) < 0.01 && Math.abs(r.afterSliders.music - 0.3) < 0.01, 'volume sliders did not update live audio');
+      assert(r.rm === true, 'reduce-motion did not toggle on');
+      assert(r.shake === 0, 'reduce-motion still shakes the camera: ' + r.shake);
+      assert(r.roll < 0.01, 'reduce-motion still rolls the camera: ' + r.roll);
+      assert(r.storedReduce === true && Math.abs(r.storedVol - 0.4) < 0.01, 'audio/motion settings did not persist');
+      assert(r.oldRM === false && Math.abs(r.oldVol - 0.85) < 0.01, 'old saves do not get safe defaults');
+    }
+  },
+  {
+    name: 'weather and sky progress with distance and reset per run/city',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start(); updateAtmosphere();
+        const city0=activeCity();
+        const eq0=FOG_COL.every((v,i)=>Math.abs(v-city0.fog[i])<1e-9);
+        const p0=G.atmoPhase, base=FOG_COL.slice();
+        G.dist=9000; updateAtmosphere();
+        const pMid=G.atmoPhase, fogMid=FOG_COL.slice();
+        G.dist=12000; updateAtmosphere();
+        const p1=G.atmoPhase, fog1=FOG_COL.slice();
+        render(1/60);
+        G.dist=0; SAVE.city=1; applyCity();
+        const eqCity=FOG_COL.every((v,i)=>Math.abs(v-CITIES[1].fog[i])<1e-9);
+        G.dist=12000; updateAtmosphere(); startGame({daily:false});
+        const resetP=G.atmoPhase;
+        return {eq0,p0,pMid,p1,base,fogMid,fog1,eqCity,city1Fog:CITIES[1].fog.slice(),resetP,resetFog:FOG_COL.slice()};
+      })()`);
+      assert(r.eq0 && r.p0 === 0, 'distance 0 should match the city palette exactly');
+      assert(r.pMid > 0 && r.pMid < 1, 'mid-distance phase should be interpolating: ' + r.pMid);
+      assert(r.p1 > 0.99, 'far distance should reach the dawn phase');
+      assert(String(r.fog1) !== String(r.base), 'fog did not change with distance');
+      assert(r.eqCity, 'changing city did not restore that city base palette');
+      assert(r.resetP === 0 && String(r.resetFog) === String(r.city1Fog), 'new run did not reset the atmosphere');
+    }
+  },
+  {
+    name: 'adaptive music intensity and per-skin engine profiles work',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        const profiles=SKINS.map(s=>s.engine&&s.engine.pitch);
+        const distinct=new Set(profiles).size;
+        SAVE.skin=0; updateAudio(1/60); const type0=audio.o1&&audio.o1.type;
+        SAVE.skin=3; updateAudio(1/60); const type3=audio.o1&&audio.o1.type; const pitch3=currentEngine().pitch;
+        G.state='play'; G.car.speed=0; G.car.boosting=false; G.combo=0;
+        for(let i=0;i<120;i++)updateAudio(1/60);
+        const rest=audio.intensity;
+        G.car.speed=MAXS; G.car.boosting=true; G.combo=5;
+        for(let i=0;i<120;i++)updateAudio(1/60);
+        const fast=audio.intensity;
+        return {ready:audio.ready,distinct,type0,type3,pitch3,rest,fast,hasFilter:!!audio.musicFilter};
+      })()`);
+      assert(r.ready, 'audio did not initialise');
+      assert(r.distinct >= 3, 'skins do not have distinct engine profiles');
+      assert(r.type0 === 'sawtooth' && r.type3 === 'triangle', 'skin engine wave did not change: ' + r.type0 + '/' + r.type3);
+      assert(r.pitch3 === 1.12, 'skin engine pitch profile wrong');
+      assert(r.fast > r.rest + 0.3, 'music intensity did not rise with speed/boost: ' + r.rest + ' -> ' + r.fast);
+      assert(r.hasFilter, 'music filter bus missing');
+    }
+  },
+  {
+    name: 'photo capture returns a real PNG during play and crash',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start(); for(let i=0;i<60;i++)update(1/60);
+        const play=window.__capturePhoto();
+        const btn=document.getElementById('btnPhoto'); const rect=btn.getBoundingClientRect();
+        const hit=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
+        const hitOK=hit===btn||btn.contains(hit);
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const crash=window.__capturePhoto();
+        return {playLen:play.length,crashLen:crash.length,playPrefix:play.slice(0,22),crashPrefix:crash.slice(0,22),hitOK};
+      })()`);
+      assert(r.playPrefix === 'data:image/png;base64,' && r.playLen > 20000, 'play photo is not a real PNG');
+      assert(r.crashPrefix === 'data:image/png;base64,' && r.crashLen > 20000, 'crash photo is not a real PNG');
+      assert(r.hitOK, 'the photo button is not hit-testable');
+    }
+  },
+  {
+    name: 'adaptive quality steps down and recovers with a cooldown',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        resScale=1; G.qualAt=0;
+        const a=tuneQuality(30,10000), s1=resScale;
+        const b=tuneQuality(30,11000), s2=resScale;
+        const c=tuneQuality(60,14000), s3=resScale;
+        const d=tuneQuality(30,20000), s4=resScale;
+        return {a,b,c,d,s1,s2,s3,s4,w:canvas.width,h:canvas.height};
+      })()`);
+      assert(r.a && r.s1 < 1, 'low FPS did not step resolution down');
+      assert(!r.b && r.s2 === r.s1, 'quality changed again inside the cooldown');
+      assert(r.c && r.s3 > r.s2, 'high FPS did not step resolution back up after cooldown');
+      assert(r.d && r.s4 < r.s3, 'low FPS did not step down again after cooldown');
+      assert(r.w >= 2 && r.h >= 2, 'canvas resolution became invalid');
+    }
+  },
+  {
     name: 'the touch pads drive the car',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -830,6 +1118,59 @@ export const mobileSuite = [
       assert(r.paused === 'none', 'the touch pads are visible while paused');
       assert(r.menu === 'none', 'the touch pads are visible back on the menu');
     }
+  },
+  {
+    name: 'touch tutorial appears once and left-handed/sensitivity settings work',
+    async run(p) {
+      const first = await p.evaluate(`(function(){
+        const tut=document.getElementById('tutorial');
+        const before=tut.classList.contains('on');
+        window.__start();
+        const shown=tut.classList.contains('on');
+        const gas=document.getElementById('tGas');
+        gas.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerId:11}));
+        const dismissed=!tut.classList.contains('on')&&SAVE.touchTutorial===true&&
+          JSON.parse(localStorage.getItem('mr.save.v2')||'{}').touchTutorial===true;
+        gas.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:11}));
+        const left0=document.getElementById('tLeft').getBoundingClientRect().left;
+        const gas0=document.getElementById('tGas').getBoundingClientRect().left;
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="settings"]').click();
+        document.querySelector('[data-act="lefty"]').click();
+        document.querySelector('[data-act="close"]').click();
+        const left1=document.getElementById('tLeft').getBoundingClientRect().left;
+        const gas1=document.getElementById('tGas').getBoundingClientRect().left;
+        function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
+          return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
+        function overlap(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
+        const dial=box('dial'), gasB=box('tGas'), nitro=box('tNitro'), topR=box('topR'), leftB=box('tLeft');
+        const layoutOK=!overlap(dial,gasB)&&!overlap(dial,nitro)&&!overlap(gasB,topR)&&!overlap(leftB,topR);
+        SAVE.touchSensitivity='low'; persist();
+        window.__start(); window.__key('KeyD',true);
+        for(let i=0;i<6;i++)update(1/60);
+        const low=G.car.steer; window.__key('KeyD',false);
+        SAVE.touchSensitivity='high'; persist();
+        window.__start(); window.__key('KeyD',true);
+        for(let i=0;i<6;i++)update(1/60);
+        const high=G.car.steer; window.__key('KeyD',false);
+        const stored=JSON.parse(localStorage.getItem('mr.save.v2')||'{}');
+        return {before,shown,dismissed,lefty:SAVE.leftHanded,swapped:gas1<left1&&left0<gas0,layoutOK,
+                low,high,storedTut:stored.touchTutorial,storedLeft:stored.leftHanded,storedSens:stored.touchSensitivity};
+      })()`);
+      assert(!first.before && first.shown, 'touch tutorial did not appear on first run');
+      assert(first.dismissed, 'touch tutorial did not dismiss and persist');
+      assert(first.lefty && first.swapped, 'left-handed pad layout did not swap sides');
+      assert(first.layoutOK, 'left-handed phone layout has overlapping controls');
+      assert(first.high > first.low + 0.1, 'steering sensitivity did not change response: ' + first.low + ' vs ' + first.high);
+      assert(first.storedTut === true && first.storedLeft === true && first.storedSens === 'high', 'touch settings did not persist');
+      await p.goto(GAME, 600);
+      const second = await p.evaluate(`(function(){window.__start();return {
+        tut:document.getElementById('tutorial').classList.contains('on'),
+        lefty:document.body.classList.contains('lefty'),
+        sens:SAVE.touchSensitivity};})()`);
+      assert(!second.tut, 'touch tutorial appeared again after being dismissed');
+      assert(second.lefty && second.sens === 'high', 'touch settings were lost on reload');
+    }
   }
 ];
 
@@ -847,11 +1188,16 @@ export const landscapeSuite = [
         const topL=box('topL'), left=box('tLeft'), meters=box('meters');
         const menu=document.getElementById('menu');
         const menuOverflow=getComputedStyle(menu).overflowY;
+        document.body.classList.add('lefty');
+        const lGas=box('tGas'), lNitro=box('tNitro'), lLeft=box('tLeft'), lRight=box('tRight'), lBrake=box('tBrake');
+        const lefty={gas:overlap(dial,lGas),nitro:overlap(dial,lNitro),left:overlap(dial,lLeft),
+                     brake:overlap(dial,lBrake),topR:overlap(topR,lRight),meters:overlap(lLeft,meters)};
+        document.body.classList.remove('lefty');
         return {overlapGas:overlap(dial,gas),overlapNitro:overlap(dial,nitro),
                 overlapTopR:overlap(dial,topR),overlapBrake:overlap(dial,brake),
                 overlapDialTopL:overlap(dial,topL),overlapDialLeft:overlap(dial,left),
                 overlapLeftMeters:overlap(left,meters),overlapTopRNitro:overlap(topR,nitro),
-                overlapTopRGas:overlap(topR,gas),
+                overlapTopRGas:overlap(topR,gas),lefty,
                 menuOverflow:menuOverflow,vw:innerWidth,vh:innerHeight};
       })()`);
       assert(!r.overlapGas, 'the dial overlaps the throttle pad in landscape');
@@ -863,6 +1209,7 @@ export const landscapeSuite = [
       assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter in landscape');
       assert(!r.overlapTopRNitro, 'the nitro pad overlaps the score readout in landscape');
       assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout in landscape');
+      for (const k of ['gas','nitro','left','brake','topR','meters']) assert(!r.lefty[k], 'left-handed landscape overlap: ' + k);
       assert(r.menuOverflow === 'auto' || r.menuOverflow === 'scroll', 'the menu cannot scroll on a short screen');
     }
   }
@@ -880,9 +1227,13 @@ export const shortSuite = [
         window.__start();
         const meters=box('meters'), topL=box('topL'), dial=box('dial'), nitro=box('tNitro');
         const left=box('tLeft'), topR=box('topR'), gas=box('tGas');
+        document.body.classList.add('lefty');
+        const lGas=box('tGas'), lLeft=box('tLeft'), lNitro=box('tNitro');
+        const lefty={metersGas:overlap(meters,lGas),dialLeft:overlap(dial,lLeft),dialNitro:overlap(dial,lNitro)};
+        document.body.classList.remove('lefty');
         return {overlapTopL:overlap(meters,topL),overlapNitro:overlap(dial,nitro),
                 overlapTopRNitro:overlap(topR,nitro),overlapLeftMeters:overlap(left,meters),
-                overlapTopRGas:overlap(topR,gas),
+                overlapTopRGas:overlap(topR,gas),lefty,
                 vw:innerWidth,vh:innerHeight};
       })()`);
       assert(!r.overlapTopL, 'the nitrous meter overlaps the distance readout on a short phone');
@@ -890,6 +1241,7 @@ export const shortSuite = [
       assert(!r.overlapTopRNitro, 'the nitro pad overlaps the score readout on a short phone');
       assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout on a short phone');
       assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter on a short phone');
+      for (const k of ['metersGas','dialLeft','dialNitro']) assert(!r.lefty[k], 'left-handed short-phone overlap: ' + k);
     }
   }
 ];

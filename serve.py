@@ -38,6 +38,24 @@ COMMIT_EVERY = 300.0     # seconds between leaderboard.json commits
 
 VALID_CITIES = {'neo', 'kowloon', 'shibuya', 'offshore'}
 VALID_SKINS = {'noir', 'vapor', 'ember', 'ghost', 'toxic'}
+# Plausibility bounds for public submissions (deliberately generous: a normal
+# run is ~2.4 score/m plus near-miss bonuses).
+MAX_DIST = 10_000_000
+MAX_SCORE = 100_000_000
+MAX_SCORE_PER_M = 200
+MAX_SCORE_BONUS = 10_000
+
+
+def _env_num(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+RATE_LIMIT_MAX = int(_env_num('LEADERBOARD_RATE_LIMIT_MAX', 30))
+RATE_LIMIT_WINDOW = _env_num('LEADERBOARD_RATE_LIMIT_WINDOW', 60)
+LOGGING = os.environ.get('LEADERBOARD_LOG', '1').lower() not in ('0', 'false', 'no', 'off', '')
 
 os.chdir(ROOT)
 
@@ -58,6 +76,9 @@ def _archon(*args, stdin=None):
 
 
 _lock = threading.Lock()          # guards _board / _board_seq / _pending
+_rate_lock = threading.Lock()
+_rate_hits = {}
+_metrics = {'requests': 0, 'posts': 0, 'rejected': 0, 'rate_limited': 0, 'duplicates': 0}
 _wal_lock = threading.Lock()      # guards every read/write/trim of the WAL file
 _load_lock = threading.Lock()     # serialises store reads (the CLI is slow and lock-hungry)
 _persist_lock = threading.Lock()  # serialises store writes, mirroring and WAL trimming
@@ -410,6 +431,69 @@ def _commit_worker():
         pass
 
 
+def sanitise_submission(data):
+    """Validate and normalise a POST body. Returns (entry, error, status)."""
+    if not isinstance(data, dict):
+        return None, 'bad json', 400
+    raw_name = data.get('name', '')
+    raw_name = raw_name if isinstance(raw_name, str) else ''
+    name = re.sub(r'[^A-Z0-9 _-]', '', raw_name.upper()).strip()[:12] or 'ANON'
+    raw_score = data.get('score', 0)
+    raw_dist = data.get('dist', 0)
+    if isinstance(raw_score, bool) or isinstance(raw_dist, bool):
+        return None, 'bad fields', 400
+    try:
+        score = int(raw_score)
+        dist = int(raw_dist)
+    except (TypeError, ValueError, OverflowError):
+        return None, 'bad fields', 400
+    if score < 0 or dist < 0:
+        return None, 'bad values', 400
+    if score > MAX_SCORE or dist > MAX_DIST:
+        return None, 'bad values', 400
+    if score > dist * MAX_SCORE_PER_M + MAX_SCORE_BONUS:
+        return None, 'implausible score', 400
+    raw_city = data.get('city', '')
+    raw_skin = data.get('skin', '')
+    city = raw_city.strip().lower() if isinstance(raw_city, str) else ''
+    skin = raw_skin.strip().lower() if isinstance(raw_skin, str) else ''
+    city = city if city in VALID_CITIES else ''
+    skin = skin if skin in VALID_SKINS else ''
+    raw_daily = data.get('daily', '')
+    daily = raw_daily.strip() if isinstance(raw_daily, str) and re.match(r'^\d{4}-\d{2}-\d{2}$', raw_daily.strip()) else ''
+    raw_sid = data.get('submission_id', '')
+    sid = re.sub(r'[^A-Za-z0-9_-]', '', raw_sid)[:64] if isinstance(raw_sid, str) else ''
+    entry = {'name': name, 'score': score, 'dist': dist,
+             'city': city, 'skin': skin, 'ts': int(time.time() * 1000)}
+    if daily:
+        entry['daily'] = daily
+    if sid:
+        entry['submission_id'] = sid
+    return entry, None, 200
+
+
+def _rate_allowed(ip):
+    if RATE_LIMIT_MAX <= 0:
+        return True
+    now = time.time()
+    with _rate_lock:
+        hits = _rate_hits.setdefault(ip, [])
+        cutoff = now - RATE_LIMIT_WINDOW
+        hits[:] = [t for t in hits if t > cutoff]
+        if len(hits) >= RATE_LIMIT_MAX:
+            return False
+        hits.append(now)
+        if len(_rate_hits) > 500:
+            for k in [k for k, v in _rate_hits.items() if not v or v[-1] <= cutoff]:
+                _rate_hits.pop(k, None)
+        return True
+
+
+def _bump_metric(name, n=1):
+    with _lock:
+        _metrics[name] = _metrics.get(name, 0) + n
+
+
 # Explicit static allowlist: unlike SimpleHTTPRequestHandler this never serves
 # .git/, serve.py, journals, or anything else in the repository.
 STATIC = {
@@ -438,6 +522,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---- helpers ----
     def _json(self, obj, code=200):
+        _bump_metric('requests')
+        if LOGGING and self.command in ('GET', 'POST'):
+            path = urllib.parse.urlparse(self.path).path
+            if path.startswith('/api/') or path == '/leaderboard.json':
+                print(f'MIDNIGHT RUN {self.command} {path} {code}', flush=True)
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
@@ -480,6 +569,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path in ('/leaderboard.json', '/api/leaderboard'):
             return self._json(self._board_doc())
+        if path == '/api/health':
+            with _lock:
+                b = _board
+                data = {'ok': True, 'doc': DOC,
+                        'entries': len(b['entries']) if b else 0,
+                        'store_loaded': bool(b and b.get('store_loaded')),
+                        'revision': b['revision'] if b else 0,
+                        'pending': bool(_pending), 'metrics': dict(_metrics)}
+            return self._json(data)
         if path in STATIC:
             rel, ctype = STATIC[path]
             return self._serve_static(rel, ctype)
@@ -489,40 +587,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path != '/api/leaderboard':
             return self.send_error(404)
+        _bump_metric('posts')
+        ip = self.headers.get('CF-Connecting-IP') or self.client_address[0]
+        if not _rate_allowed(ip):
+            _bump_metric('rate_limited')
+            _bump_metric('rejected')
+            return self._json({'ok': False, 'error': 'rate limited'}, 429)
         try:
             n = int(self.headers.get('Content-Length', ''))
         except (TypeError, ValueError):
+            _bump_metric('rejected')
             return self._json({'ok': False, 'error': 'bad length'}, 400)
         if n <= 0 or n > MAX_BODY:
+            _bump_metric('rejected')
             return self._json({'ok': False, 'error': 'bad length'}, 413 if n > MAX_BODY else 400)
         try:
             data = json.loads(self.rfile.read(n))
         except Exception:
+            _bump_metric('rejected')
             return self._json({'ok': False, 'error': 'bad json'}, 400)
-        if not isinstance(data, dict):
-            return self._json({'ok': False, 'error': 'bad json'}, 400)
-        raw_name = data.get('name', '')
-        raw_name = raw_name if isinstance(raw_name, str) else ''
-        name = re.sub(r'[^A-Z0-9 _-]', '', raw_name.upper()).strip()[:12] or 'ANON'
-        raw_score = data.get('score', 0)
-        raw_dist = data.get('dist', 0)
-        if isinstance(raw_score, bool) or isinstance(raw_dist, bool):
-            return self._json({'ok': False, 'error': 'bad fields'}, 400)
-        try:
-            score = int(raw_score)
-            dist = int(raw_dist)
-        except (TypeError, ValueError, OverflowError):
-            return self._json({'ok': False, 'error': 'bad fields'}, 400)
-        if score < 0 or dist < 0 or score > 10**9 or dist > 10**9:
-            return self._json({'ok': False, 'error': 'bad values'}, 400)
-        raw_city = data.get('city', '')
-        raw_skin = data.get('skin', '')
-        city = raw_city.strip().lower() if isinstance(raw_city, str) else ''
-        skin = raw_skin.strip().lower() if isinstance(raw_skin, str) else ''
-        city = city if city in VALID_CITIES else ''
-        skin = skin if skin in VALID_SKINS else ''
-        entry = {'name': name, 'score': score, 'dist': dist,
-                 'city': city, 'skin': skin, 'ts': int(time.time() * 1000)}
+        entry, err, code = sanitise_submission(data)
+        if err:
+            _bump_metric('rejected')
+            return self._json({'ok': False, 'error': err}, code)
+        # idempotent replays: the same submission_id never creates a second row
+        sid = entry.get('submission_id')
+        if sid:
+            load_board()
+            duplicate = None
+            with _lock:
+                if _board:
+                    for e in _board['entries']:
+                        if e.get('submission_id') == sid:
+                            _metrics['duplicates'] = _metrics.get('duplicates', 0) + 1
+                            duplicate = {'ok': True, 'entries': list(_board['entries']),
+                                         'updated': _board['updated'], 'duplicate': True}
+                            break
+            if duplicate is not None:
+                return self._json(duplicate)
         entries, now = add_entry(entry)
         # the archon write and the git publish are slow: do them in the background
         _persist_worker()

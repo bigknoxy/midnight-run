@@ -17,14 +17,15 @@ const TEST_WAL = path.join(ROOT, 'leaderboard-test.wal.jsonl');
 export function assert(c, m) { if (!c) throw new Error(m || 'assertion failed'); }
 export function eq(a, b, m) { if (a !== b) throw new Error(`${m || 'not equal'}: got ${a}, expected ${b}`); }
 
-async function waitForServer() {
+async function waitForServer(port = PORT) {
+  const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 80; i++) {
     // poll a static route: this must NOT touch load_board(), so a test can POST
     // before any board read happens on the freshly restarted service
-    try { const r = await fetch(BASE + '/index.html'); if (r.ok) return true; } catch (e) { /* not up */ }
+    try { const r = await fetch(base + '/index.html'); if (r.ok) return true; } catch (e) { /* not up */ }
     await sleep(300);
   }
-  throw new Error('leaderboard service did not start');
+  throw new Error('leaderboard service did not start on ' + port);
 }
 
 async function getBoard() {
@@ -74,6 +75,10 @@ export const apiSuite = [
       assert(Array.isArray(j.entries), 'entries is not an array');
       assert(typeof j.endpoint === 'string', 'endpoint missing');
       assert(r.headers.get('access-control-allow-origin') === '*', 'CORS header missing');
+      const h = await fetch(BASE + '/api/health');
+      eq(h.status, 200, 'health status');
+      const hj = await h.json();
+      assert(hj.ok === true && hj.doc === 'leaderboard-test', 'health payload wrong: ' + JSON.stringify(hj));
     }
   },
   {
@@ -125,6 +130,23 @@ export const apiSuite = [
       eq(bob.city, '', 'unknown city was kept');
       eq(bob.skin, '', 'unknown skin was kept');
       assert(!board.entries.some(e => e.name.includes('<') || e.name.includes('!')), 'unsanitised name stored');
+    }
+  },
+  {
+    name: 'stores valid daily tags and clears invalid ones',
+    async run() {
+      const a = await (await post({ name: 'DAILYOK', score: 10, dist: 10, daily: '2026-12-17' })).json();
+      const b = await (await post({ name: 'DAILYBAD', score: 11, dist: 10, daily: 'not-a-day' })).json();
+      assert(a.ok && b.ok, 'daily posts should be accepted');
+      const board = await waitFor(async () => {
+        const brd = await getBoard();
+        return (brd.entries.some(e => e.name === 'DAILYOK') && brd.entries.some(e => e.name === 'DAILYBAD')) ? brd : null;
+      });
+      assert(board, 'daily entries did not land on the board');
+      const ok = board.entries.find(e => e.name === 'DAILYOK');
+      const bad = board.entries.find(e => e.name === 'DAILYBAD');
+      eq(ok.daily, '2026-12-17', 'valid daily tag not stored');
+      assert(!bad.daily, 'invalid daily tag was kept: ' + bad.daily);
     }
   },
   {
@@ -196,6 +218,52 @@ export const apiSuite = [
     }
   },
   {
+    name: 'rejects implausible scores and makes submission_id idempotent',
+    async run() {
+      for (const b of [{ name: 'BIG', score: 999999999, dist: 1 },
+                       { name: 'FAR', score: 10, dist: 99999999 },
+                       { name: 'RATIO', score: 50000, dist: 10 }]) {
+        eq((await post(b)).status, 400, 'implausible score accepted: ' + b.name);
+      }
+      const sid = 'sub-' + Date.now();
+      const a = await (await post({ name: 'IDEMP', score: 10, dist: 10, submission_id: sid })).json();
+      const b = await (await post({ name: 'IDEMP', score: 20, dist: 20, submission_id: sid })).json();
+      assert(a.ok && b.ok, 'idempotent posts should both return ok');
+      const board = await getBoard();
+      const rows = board.entries.filter(e => e.name === 'IDEMP');
+      eq(rows.length, 1, 'duplicate submission_id created extra rows');
+      eq(rows[0].score, 10, 'idempotent replay changed the stored score');
+    }
+  },
+  {
+    name: 'rate limit returns 429 and recovers after the window',
+    async run() {
+      const port = 8097;
+      const base = `http://127.0.0.1:${port}`;
+      const doc = 'leaderboard-test-rate';
+      const svc = spawnService({ port, doc,
+        extraEnv: { LEADERBOARD_RATE_LIMIT_MAX: '2', LEADERBOARD_RATE_LIMIT_WINDOW: '5', LEADERBOARD_LOG: '0' } });
+      try {
+        await waitForServer(port);
+        // warm the board cache first so the rate-limit window isn't spent on Archon I/O
+        await fetch(base + '/leaderboard.json');
+        const postRate = (score) => fetch(base + '/api/leaderboard', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'RATE', score, dist: 10 })
+        });
+        eq((await postRate(10)).status, 200, 'first post in window');
+        eq((await postRate(11)).status, 200, 'second post in window');
+        eq((await postRate(12)).status, 429, 'third post should be rate limited');
+        await sleep(5200);
+        eq((await postRate(13)).status, 200, 'post after window should pass');
+      } finally {
+        svc.stop();
+        spawnSync('archon', ['state', 'delete', doc], { cwd: ROOT, stdio: 'ignore' });
+        try { fs.unlinkSync(path.join(ROOT, doc + '.wal.jsonl')); } catch (e) { /* ignore */ }
+      }
+    }
+  },
+  {
     name: 'the score survives a service restart (archon backed)',
     async run(ctx) {
       const before = await getBoard();
@@ -214,12 +282,12 @@ export const apiSuite = [
   }
 ];
 
-export async function startService() {
+function spawnService({ port = PORT, doc = 'leaderboard-test', extraEnv = {} } = {}) {
   const proc = spawn('python3', ['serve.py'], {
-    cwd: ROOT, env: { ...process.env, PORT: String(PORT), LEADERBOARD_DOC: 'leaderboard-test' },
+    cwd: ROOT,
+    env: { ...process.env, PORT: String(port), LEADERBOARD_DOC: doc, ...extraEnv },
     stdio: 'ignore', detached: true
   });
-  await waitForServer();
   return {
     stop() {
       // kill the whole process group so orphaned `archon state put` children
@@ -228,6 +296,12 @@ export async function startService() {
       catch (e) { try { proc.kill('SIGKILL'); } catch (e2) { /* ignore */ } }
     }
   };
+}
+
+export async function startService(opts = {}) {
+  const svc = spawnService(opts);
+  await waitForServer(opts.port || PORT);
+  return { stop() { svc.stop(); } };
 }
 
 export function cleanup() {

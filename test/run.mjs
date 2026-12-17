@@ -27,6 +27,14 @@ head('Static validation');
   else bad('static validation', (r.stdout || '') + (r.stderr || ''));
 }
 
+// ---------- 1b. service unit tests ----------
+head('Service unit tests');
+{
+  const r = spawnSync('python3', ['test/test_serve.py'], { cwd: ROOT, encoding: 'utf-8' });
+  if (r.status === 0) ok('serve.py unit tests (merge, WAL trim, save_board refresh, sanitisation, rate limit)');
+  else bad('serve.py unit tests', (r.stdout || '') + (r.stderr || ''));
+}
+
 // ---------- 2. browser suite ----------
 head('Browser suite');
 {
@@ -100,6 +108,15 @@ head('WebGL unavailable');
   } finally { await page.close(); }
 }
 
+// ---------- 3d. performance probe ----------
+head('Performance probe');
+{
+  const r = spawnSync(process.execPath, ['test/perf-probe.mjs', '--quick'], { cwd: ROOT, encoding: 'utf-8', timeout: 180000 });
+  const line = (r.stdout || '').trim().split('\n').filter(Boolean).pop() || '';
+  if (r.status === 0) ok('performance probe: ' + line);
+  else bad('performance probe', (r.stdout || '') + (r.stderr || ''));
+}
+
 // ---------- 4. optional: leaderboard service ----------
 if (process.argv.includes('--api')) {
   head('Leaderboard service');
@@ -110,8 +127,16 @@ if (process.argv.includes('--api')) {
   api.cleanup();
   let svc = null;
   const restart = async () => {
-    if (svc) svc.stop();
-    await sleep(600);
+    if (svc) {
+      svc.stop();
+      // wait until the old listener is really gone before binding the port again
+      for (let i = 0; i < 40; i++) {
+        try { await fetch('http://127.0.0.1:8099/api/health', { signal: AbortSignal.timeout(300) }); }
+        catch (e) { break; }
+        await sleep(150);
+      }
+    }
+    await sleep(300);
     svc = await api.startService();
   };
   try {
