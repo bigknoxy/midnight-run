@@ -549,6 +549,56 @@ export const suite = [
     }
   },
   {
+    name: 'crash screen offers post-run actions and background clicks do not restart',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start({seed:0x2f6e2b1});
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const crashState=G.state;
+        const ids=['crashRetry','crashSubmit','crashPhoto','crashSettings','crashScores','crashMenu'];
+        const all=ids.every(id=>!!document.getElementById(id));
+        const extra=document.getElementById('crashExtra').textContent;
+        document.getElementById('crash').dispatchEvent(new MouseEvent('click',{bubbles:true}));
+        const afterBg=G.state;
+        document.getElementById('crashSettings').click();
+        const panelOpen=document.getElementById('panel').classList.contains('on')&&G.state==='crash';
+        document.querySelector('[data-act="close"]').click();
+        document.getElementById('crashScores').click();
+        const scoresOpen=document.getElementById('panel').classList.contains('on')&&PANEL==='scores';
+        document.querySelector('[data-act="close"]').click();
+        document.getElementById('crashMenu').click();
+        const menuState=G.state;
+        window.__start({daily:true});
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const normalVisible=!document.getElementById('crashNormal').hidden;
+        document.getElementById('crashNormal').click();
+        const afterNormal={state:G.state,daily:G.dailyMode};
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="resume"]').click();
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        document.getElementById('crashRetry').click();
+        const afterRetry={state:G.state,daily:G.dailyMode};
+        return {crashState,all,extra,afterBg,panelOpen,scoresOpen,menuState,normalVisible,afterNormal,afterRetry};
+      })()`);
+      eq(r.crashState, 'crash', 'collision did not crash');
+      assert(r.all, 'crash action buttons missing');
+      assert(/PTS/.test(r.extra) && /NEXT:/.test(r.extra), 'crash summary missing: ' + r.extra);
+      eq(r.afterBg, 'crash', 'background click restarted the run');
+      assert(r.panelOpen, 'crash Settings did not open the panel');
+      assert(r.scoresOpen, 'crash Scores did not open the leaderboard');
+      eq(r.menuState, 'menu', 'crash Menu did not return to menu');
+      assert(r.normalVisible, 'Switch to Normal not shown after a Daily crash');
+      assert(r.afterNormal.state === 'play' && !r.afterNormal.daily, 'Switch to Normal did not start a normal run');
+      assert(r.afterRetry.state === 'play' && !r.afterRetry.daily, 'Retry did not restart');
+    }
+  },
+  {
     name: 'the HUD buttons never overlap the score readout',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -558,12 +608,14 @@ export const suite = [
         const pause=box('btnPause'), scores=box('btnScores'), photo=box('btnPhoto'), topR=box('topR'), topL=box('topL');
         return {overlapPause:overlap(pause,topR),overlapScores:overlap(scores,topR),
                 overlapPhoto:overlap(photo,topR),overlapPhotoL:overlap(photo,topL),
+                overlapPS:overlap(photo,scores),overlapSP:overlap(scores,pause),overlapPP:overlap(photo,pause),
                 pause:pause,topR:topR};
       })()`);
       assert(!r.overlapPause, 'the pause button overlaps the score readout');
       assert(!r.overlapScores, 'the scores button overlaps the score readout');
       assert(!r.overlapPhoto, 'the photo button overlaps the score readout');
       assert(!r.overlapPhotoL, 'the photo button overlaps the distance readout');
+      assert(!r.overlapPS && !r.overlapSP && !r.overlapPP, 'HUD buttons overlap each other');
     }
   },
   {
@@ -621,7 +673,7 @@ export const suite = [
                      fog:FOG_COL.slice(),stored:JSON.parse(localStorage.getItem('mr.save.v2')||'{}')};
         const beforeName=SAVE.name;
         const bad=[window.__importSave('not json'),window.__importSave('{"evil":1}'),
-                   window.__importSave('[]'),window.__importSave(JSON.stringify({totals:{dist:1},x:'a'.repeat(20001)}))];
+                   window.__importSave('[]'),window.__importSave(JSON.stringify({totals:{dist:1},x:'a'.repeat(70000)}))];
         const afterBad={name:SAVE.name,dist:SAVE.totals.dist};
         // the Settings UI exposes export/import and the import box
         document.getElementById('btnPause').click();
@@ -648,6 +700,73 @@ export const suite = [
       eq(r.afterBad.dist, 20000, 'invalid import corrupted the live totals');
       assert(r.hasExport && r.hasImport, 'Settings is missing export/import buttons');
       assert(r.boxOpen, 'the import box did not open');
+    }
+  },
+  {
+    name: 'save backup handles full-length ghosts, strips pendingSubs and syncs lefty/quota state',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        SAVE.ghost=[]; for(let i=0;i<1200;i++)SAVE.ghost.push([+(i*0.1).toFixed(1),+(i*1.5).toFixed(1),0]);
+        SAVE.name='BACKUP'; SAVE.leftHanded=true; document.body.classList.add('lefty');
+        SAVE.pendingSubs=[{name:'EVIL',score:9999,dist:10,city:'neo',skin:'noir',submission_id:'evil1',ts:1}];
+        SAVE.missions={evil_key:true,commuter:true};
+        persist();
+        const json=window.__exportSave();
+        const len=json.length;
+        const parsed=JSON.parse(json);
+        const ok=window.__importSave(json);
+        const afterImport={len,ok,ghost:SAVE.ghost?SAVE.ghost.length:0,pending:(SAVE.pendingSubs||[]).length,
+                           missions:Object.keys(SAVE.missions).sort(),lefty:SAVE.leftHanded,
+                           bodyLefty:document.body.classList.contains('lefty'),name:SAVE.name};
+        const ok2=window.__importSave(JSON.stringify(Object.assign({},parsed,{leftHanded:false,pendingSubs:[{name:'X',score:1,dist:1,submission_id:'x1'}]})));
+        const lefty2=document.body.classList.contains('lefty');
+        const pending2=(SAVE.pendingSubs||[]).length;
+        const orig=Storage.prototype.setItem;
+        let calls=0;
+        Storage.prototype.setItem=function(k,v){
+          if(this===localStorage && String(v).indexOf('"ghost":[')>=0){calls++;throw new DOMException('full','QuotaExceededError');}
+          return orig.apply(this,arguments);
+        };
+        SAVE.ghost=[[0,0,0],[0.1,5,0]]; SAVE.name='QUOTA';
+        let pOK=false, pErr=null;
+        try{pOK=persist();}catch(e){pErr=String(e);}
+        Storage.prototype.setItem=orig;
+        const quota={pOK,pErr,ghost:SAVE.ghost,calls,
+          stored:(JSON.parse(localStorage.getItem('mr.save.v2')||'{}').name||'')};
+        document.body.classList.add('lefty');
+        document.getElementById('btnPause').click();
+        document.querySelector('[data-act="settings"]').click();
+        document.querySelector('[data-act="reset"]').click();
+        document.querySelector('[data-act="reset"]').click();
+        const resetLefty=document.body.classList.contains('lefty');
+        document.querySelector('[data-act="close"]').click();
+        return {afterImport,ok2,lefty2,pending2,quota,resetLefty};
+      })()`);
+      assert(r.afterImport.ok, 'full-length export did not import');
+      eq(r.afterImport.ghost, 1200, 'ghost samples lost on import');
+      eq(r.afterImport.pending, 0, 'pendingSubs were imported from untrusted save');
+      eq(r.afterImport.missions.join(','), 'commuter', 'unknown mission keys survived import');
+      assert(r.afterImport.lefty && r.afterImport.bodyLefty, 'lefty state not applied on import');
+      assert(r.ok2 && !r.lefty2, 'leftHanded=false did not clear the lefty body class');
+      eq(r.pending2, 0, 'pendingSubs were imported on the second save');
+      assert(r.quota.pOK && r.quota.calls >= 1, 'quota fallback did not retry without ghost');
+      assert(r.quota.ghost === null, 'ghost was not shed after quota failure');
+      eq(r.quota.stored, 'QUOTA', 'progress was not saved after shedding ghost');
+      assert(!r.resetLefty, 'reset did not clear the lefty body class');
+    }
+  },
+  {
+    name: 'submission_id survives a reload in saved score entries',
+    async run(p) {
+      await p.evaluate(`(function(){
+        window.__start();
+        SAVE.scores=[{name:'IDEM',score:10,dist:10,city:'neo',skin:'noir',daily:'',submission_id:'sid-abc_1',ts:1}];
+        persist();
+      })()`);
+      await p.goto(GAME, 700);
+      const sid = await p.evaluate('SAVE.scores[0] && SAVE.scores[0].submission_id');
+      eq(sid, 'sid-abc_1', 'submission_id was lost across reload');
     }
   },
   {
@@ -741,6 +860,62 @@ export const suite = [
       assert(!r.evPaused, 'beforeunload remained guarded while paused');
       assert(r.stillPaused, 'returning to the tab auto-resumed the game');
       assert(!r.evMenu, 'beforeunload was guarded on the menu');
+    }
+  },
+  {
+    name: 'traffic stays fair, cars follow instead of overlapping and the slow-boat exploit is closed',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start();
+        const startLat=G.car.lat, startLane=START_LANE;
+        const cars=G.traffic.slice();
+        function laneGaps(list){
+          let min=1e9;
+          for(let i=0;i<list.length;i++)for(let j=i+1;j<list.length;j++){
+            if(Math.abs(list[i].latBase-list[j].latBase)<0.6)min=Math.min(min,Math.abs(list[i].z-list[j].z));
+          }
+          return min;
+        }
+        const initialGap=laneGaps(cars);
+        const startClear=cars.every(t=>Math.abs(t.latBase-startLane)>=0.6||Math.abs(t.z-G.car.z)>=140);
+        // no 4-lane band within ~9m (collision window) in the initial traffic
+        let wall=false;
+        for(let z=-100;z<800;z+=4){
+          const lanes=new Set();
+          for(const t of G.traffic)if(Math.abs(t.z-z)<9)lanes.add(t.latBase);
+          if(lanes.size>=4){wall=true;break;}
+        }
+        // car-following: trailing faster car must not pass through leader
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+120,lat:1.75,speed:10,tint:[1,1,1],latBase:1.75,passed:false,sway:0});
+        G.traffic.push({z:G.car.z+130,lat:1.75,speed:35,tint:[1,1,1],latBase:1.75,passed:false,sway:0});
+        for(let i=0;i<120;i++)updateTraffic(1/60);
+        const laneCars=G.traffic.filter(t=>Math.abs(t.latBase-1.75)<0.6).sort((a,b)=>a.z-b.z);
+        const gapAfter=laneCars.length>=2?laneCars[1].z-laneCars[0].z:999;
+        const noPass=gapAfter>=6.0;
+        // slow-boat: no throttle for 8 s must not leave the car crawling far below traffic
+        window.__start(); window.__key('KeyW',false); window.__key('KeyS',false);
+        for(let i=0;i<480;i++)update(1/60);
+        const idleSpeed=G.car.speed;
+        window.__start(); window.__key('KeyS',true);
+        for(let i=0;i<480;i++)update(1/60);
+        const brakeSpeed=G.car.speed; window.__key('KeyS',false);
+        // speed-scaled score per metre
+        const lowRate=distanceScorePerMetre(10), highRate=distanceScorePerMetre(70);
+        // normal runs should not reuse one hardcoded seed
+        window.__start({daily:false}); const rngA=rngState;
+        window.__start({daily:false}); const rngB=rngState;
+        return {startLat,startLane,initialGap,startClear,wall,noPass,gapAfter,idleSpeed,brakeSpeed,lowRate,highRate,rngA,rngB};
+      })()`);
+      eq(r.startLat, r.startLane, 'player did not start centred in a lane');
+      assert(r.startClear, 'start lane was not kept clear for the launch');
+      assert(r.initialGap >= 23.5, 'same-lane traffic spawned too close: ' + r.initialGap);
+      assert(!r.wall, 'initial traffic formed a 4-lane wall');
+      assert(r.noPass, 'trailing traffic passed through its leader (gap ' + r.gapAfter + ')');
+      assert(r.idleSpeed > 22, 'idle car can crawl far below cruise floor: ' + r.idleSpeed);
+      assert(r.brakeSpeed > 17, 'braking can hold a crawl speed indefinitely: ' + r.brakeSpeed);
+      assert(r.lowRate < r.highRate * 0.6, 'distance score is not speed-scaled');
+      assert(r.rngA !== 0x2f6e2b1 || r.rngB !== 0x2f6e2b1, 'normal runs still use the fixed seed');
     }
   },
   {
@@ -900,6 +1075,39 @@ export const suite = [
     }
   },
   {
+    name: 'Submit best respects the Daily tab and posts the Daily run',
+    async run(p) {
+      const r = await p.evaluate(`(async function(){
+        const orig=window.fetch;
+        try{
+          const today=utcDateStr();
+          SAVE.scores=[
+            {name:'ME',score:5000,dist:1000,city:'neo',skin:'noir',ts:1},
+            {name:'ME',score:1200,dist:500,city:'neo',skin:'noir',daily:today,ts:2}
+          ];
+          LB.endpoint='https://lb.test'; LB.ready=true; LB.entries=[]; SAVE.pendingSubs=[];
+          const bodies=[];
+          window.fetch=function(url,opts){
+            bodies.push(JSON.parse(opts.body));
+            return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve({ok:true,
+              entries:[{name:'ME',score:1200,dist:500,city:'neo',skin:'noir',daily:today,ts:3}],updated:5})});
+          };
+          SCORES_TAB='daily';
+          const okDaily=await submitBest();
+          SCORES_TAB='global';
+          const okGlobal=await submitBest();
+          return {today,okDaily,okGlobal,bodies};
+        }finally{window.fetch=orig;SCORES_TAB='global';}
+      })()`);
+      assert(r.okDaily && r.okGlobal, 'submits should succeed');
+      eq(r.bodies.length, 2, 'expected two submissions');
+      eq(r.bodies[0].score, 1200, 'Daily tab did not submit the Daily run');
+      eq(r.bodies[0].daily, r.today, 'Daily submission missing daily tag');
+      eq(r.bodies[1].score, 5000, 'Global tab did not submit the all-time best');
+      assert(!r.bodies[1].daily, 'Global best unexpectedly had a daily tag');
+    }
+  },
+  {
     name: 'volume, mute and reduce-motion settings work and persist',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -1029,6 +1237,39 @@ export const suite = [
     }
   },
   {
+    name: 'every procedural mesh has outward-consistent triangle winding',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        function stats(mesh){
+          let bad=0,total=0,degenerate=0;
+          const o=mesh.layout.stride/4,v=mesh.v;
+          for(let t=0;t+2<mesh.ni;t+=3){
+            const i0=mesh.i[t],i1=mesh.i[t+1],i2=mesh.i[t+2];
+            const a=i0*o,b=i1*o,c=i2*o;
+            const e1x=v[b]-v[a],e1y=v[b+1]-v[a+1],e1z=v[b+2]-v[a+2];
+            const e2x=v[c]-v[a],e2y=v[c+1]-v[a+1],e2z=v[c+2]-v[a+2];
+            const nx=e1y*e2z-e1z*e2y,ny=e1z*e2x-e1x*e2z,nz=e1x*e2y-e1y*e2x;
+            const l=Math.hypot(nx,ny,nz)||1;
+            if(l<1e-8){degenerate++;continue;}
+            const nax=(v[a+3]+v[b+3]+v[c+3])/3,nay=(v[a+4]+v[b+4]+v[c+4])/3,naz=(v[a+5]+v[b+5]+v[c+5])/3;
+            const ml=Math.hypot(nax,nay,naz)||1;
+            total++;
+            if((nx*nax+ny*nay+nz*naz)/(l*ml) < 0) bad++;
+          }
+          return {triangles:total,bad,degenerate};
+        }
+        return {
+          car:stats(carMesh),wheel:stats(wheelMesh),traffic:stats(trafficMesh),
+          props:stats(propsMesh),buildings:stats(bldMesh),signs:stats(signMesh),road:stats(roadMesh)
+        };
+      })()`);
+      for (const [name, m] of Object.entries(r)) {
+        assert(m.triangles > 0, name + ' mesh has no triangles');
+        eq(m.bad, 0, name + ' mesh has inverted-winding triangles: ' + JSON.stringify(m));
+      }
+    }
+  },
+  {
     name: 'the touch pads drive the car',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -1084,10 +1325,13 @@ export const mobileSuite = [
         window.__start();
         const dial=box('dial'), topR=box('topR'), meters=box('meters'), topL=box('topL');
         const nitro=box('tNitro'), gas=box('tGas'), left=box('tLeft');
+        const photo=box('btnPhoto'), scores=box('btnScores'), pause=box('btnPause');
         return {dialTop:topR, overlapDial:overlap(dial,topR), overlapMeters:overlap(meters,topL),
                 overlapDialTopL:overlap(dial,topL), overlapTopRNitro:overlap(topR,nitro),
                 overlapTopRGas:overlap(topR,gas), overlapDialNitro:overlap(dial,nitro),
                 overlapLeftMeters:overlap(left,meters),
+                overlapPS:overlap(photo,scores),overlapSP:overlap(scores,pause),overlapPP:overlap(photo,pause),
+                overlapPhotoTopL:overlap(photo,topL),overlapTopRButtons:overlap(topR,pause)||overlap(topR,scores)||overlap(topR,photo),
                 vw:innerWidth, vh:innerHeight};
       })()`);
       assert(!r.overlapDial, 'the speedometer overlaps the score readout on a phone');
@@ -1097,6 +1341,8 @@ export const mobileSuite = [
       assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout on a phone');
       assert(!r.overlapDialNitro, 'the speedometer overlaps the nitro pad on a phone');
       assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter on a phone');
+      assert(!r.overlapPS && !r.overlapSP && !r.overlapPP, 'HUD buttons overlap each other on a phone');
+      assert(!r.overlapPhotoTopL && !r.overlapTopRButtons, 'HUD buttons overlap readouts on a phone');
     }
   },
   {
@@ -1189,9 +1435,11 @@ export const landscapeSuite = [
         const menu=document.getElementById('menu');
         const menuOverflow=getComputedStyle(menu).overflowY;
         document.body.classList.add('lefty');
+        const lDial=box('dial');
         const lGas=box('tGas'), lNitro=box('tNitro'), lLeft=box('tLeft'), lRight=box('tRight'), lBrake=box('tBrake');
-        const lefty={gas:overlap(dial,lGas),nitro:overlap(dial,lNitro),left:overlap(dial,lLeft),
-                     brake:overlap(dial,lBrake),topR:overlap(topR,lRight),meters:overlap(lLeft,meters)};
+        const lefty={gas:overlap(lDial,lGas),nitro:overlap(lDial,lNitro),left:overlap(lDial,lLeft),
+                     brake:overlap(lDial,lBrake),topR:overlap(topR,lRight),meters:overlap(lLeft,meters),
+                     dialTopL:overlap(lDial,topL),gasTopL:overlap(lGas,topL)};
         document.body.classList.remove('lefty');
         return {overlapGas:overlap(dial,gas),overlapNitro:overlap(dial,nitro),
                 overlapTopR:overlap(dial,topR),overlapBrake:overlap(dial,brake),
@@ -1209,7 +1457,7 @@ export const landscapeSuite = [
       assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter in landscape');
       assert(!r.overlapTopRNitro, 'the nitro pad overlaps the score readout in landscape');
       assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout in landscape');
-      for (const k of ['gas','nitro','left','brake','topR','meters']) assert(!r.lefty[k], 'left-handed landscape overlap: ' + k);
+      for (const k of ['gas','nitro','left','brake','topR','meters','dialTopL','gasTopL']) assert(!r.lefty[k], 'left-handed landscape overlap: ' + k);
       assert(r.menuOverflow === 'auto' || r.menuOverflow === 'scroll', 'the menu cannot scroll on a short screen');
     }
   }

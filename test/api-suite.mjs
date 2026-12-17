@@ -135,8 +135,10 @@ export const apiSuite = [
   {
     name: 'stores valid daily tags and clears invalid ones',
     async run() {
-      const a = await (await post({ name: 'DAILYOK', score: 10, dist: 10, daily: '2026-12-17' })).json();
+      const today = new Date().toISOString().slice(0, 10);
+      const a = await (await post({ name: 'DAILYOK', score: 10, dist: 10, daily: today })).json();
       const b = await (await post({ name: 'DAILYBAD', score: 11, dist: 10, daily: 'not-a-day' })).json();
+      const c = await (await post({ name: 'DAILYFUTURE', score: 12, dist: 10, daily: '2099-99-99' })).json();
       assert(a.ok && b.ok, 'daily posts should be accepted');
       const board = await waitFor(async () => {
         const brd = await getBoard();
@@ -145,8 +147,11 @@ export const apiSuite = [
       assert(board, 'daily entries did not land on the board');
       const ok = board.entries.find(e => e.name === 'DAILYOK');
       const bad = board.entries.find(e => e.name === 'DAILYBAD');
-      eq(ok.daily, '2026-12-17', 'valid daily tag not stored');
+      eq(ok.daily, today, 'valid daily tag not stored');
       assert(!bad.daily, 'invalid daily tag was kept: ' + bad.daily);
+      assert(c.ok, 'future daily post should be sanitised not rejected');
+      const future = board.entries.find(e => e.name === 'DAILYFUTURE');
+      assert(future && !future.daily, 'future daily tag was kept: ' + (future && future.daily));
     }
   },
   {
@@ -226,13 +231,15 @@ export const apiSuite = [
         eq((await post(b)).status, 400, 'implausible score accepted: ' + b.name);
       }
       const sid = 'sub-' + Date.now();
-      const a = await (await post({ name: 'IDEMP', score: 10, dist: 10, submission_id: sid })).json();
-      const b = await (await post({ name: 'IDEMP', score: 20, dist: 20, submission_id: sid })).json();
+      const [a, b] = await Promise.all([
+        post({ name: 'IDEMP', score: 10, dist: 10, submission_id: sid }).then(r => r.json()),
+        post({ name: 'IDEMP', score: 20, dist: 20, submission_id: sid }).then(r => r.json())
+      ]);
       assert(a.ok && b.ok, 'idempotent posts should both return ok');
       const board = await getBoard();
       const rows = board.entries.filter(e => e.name === 'IDEMP');
-      eq(rows.length, 1, 'duplicate submission_id created extra rows');
-      eq(rows[0].score, 10, 'idempotent replay changed the stored score');
+      eq(rows.length, 1, 'concurrent duplicate submission_id created extra rows');
+      assert(rows[0].score === 10 || rows[0].score === 20, 'stored score wrong');
     }
   },
   {

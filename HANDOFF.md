@@ -15,8 +15,8 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 * **How it is verified**: `node test/run.mjs` drives the real game in headless Chrome; CI runs it and
   **blocks the deploy if it fails**. `agy --model gemini-4-neon-high` is used as an independent reviewer.
 * **Right now**: the game, the CI, the Pages deploy, the releases, the versioning and the leaderboard
-  service all work. The full suite is green: **63 passed, 0 failed** (static + Python service unit +
-  42 desktop + 3 phone + landscape + short-portrait + WebGL-unavailable + perf probe + 12 service).
+  service all work. The full suite is green: **69 passed, 0 failed** (static + Python service unit +
+  48 desktop + 3 phone + landscape + short-portrait + WebGL-unavailable + perf probe + 12 service).
   Four independent `agy` review rounds have been run and every BLOCKER/MAJOR fixed. All issues in
   the backlog (#7–#26) are implemented and closed **except #8**, the manual physical-device pass.
 
@@ -37,8 +37,8 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 | Releases | v1.0.0 … v1.0.5, each with `index.html` attached |
 
 ### Open
-**Nothing known.** The full suite is green: **63 passed, 0 failed**
-(`node test/run.mjs --api` — static + Python service unit tests + 42 desktop + 3 phone + landscape +
+**Nothing known.** The full suite is green: **69 passed, 0 failed**
+(`node test/run.mjs --api` — static + Python service unit tests + 48 desktop + 3 phone + landscape +
 short-portrait + WebGL-unavailable + perf probe + 12 leaderboard-service tests). Reviewer rounds 3
 and 4 found and all fixes are landed:
 * **Leaderboard service**: WAL is scoped per `LEADERBOARD_DOC`; startup loads Archon *before*

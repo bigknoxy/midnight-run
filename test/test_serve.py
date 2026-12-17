@@ -19,6 +19,8 @@ os.environ['LEADERBOARD_LOG'] = '0'
 _spec = importlib.util.spec_from_file_location('mr_serve_under_test', str(ROOT / 'serve.py'))
 serve = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(serve)
+import datetime
+_TODAY = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
 
 
 class StoreStub:
@@ -34,6 +36,7 @@ class ServeUnitTests(unittest.TestCase):
         serve._board = None
         serve._board_seq = 0
         serve._pending = False
+        serve._seen_sids.clear()
         serve._metrics = {'requests': 0, 'posts': 0, 'rejected': 0, 'rate_limited': 0, 'duplicates': 0}
         self._orig = (serve._read_store, serve._archon, serve.write_mirror, serve._commit_worker)
         serve.write_mirror = lambda entries, updated: None
@@ -97,12 +100,12 @@ class ServeUnitTests(unittest.TestCase):
     def test_sanitise_submission_fields_and_bounds(self):
         e, err, code = serve.sanitise_submission(
             {'name': '  bob!@# ', 'score': 55, 'dist': 12, 'city': 'NEO', 'skin': 'evil',
-             'daily': '2026-12-17', 'submission_id': 'abc_123!'})
+             'daily': _TODAY, 'submission_id': 'abc_123!'})
         self.assertIsNone(err)
         self.assertEqual(e['name'], 'BOB')
         self.assertEqual(e['city'], 'neo')
         self.assertEqual(e['skin'], '')
-        self.assertEqual(e['daily'], '2026-12-17')
+        self.assertEqual(e['daily'], _TODAY)
         self.assertEqual(e['submission_id'], 'abc_123')
         e2, err2, _ = serve.sanitise_submission({'name': None, 'score': 10})
         self.assertIsNone(err2)
@@ -128,6 +131,107 @@ class ServeUnitTests(unittest.TestCase):
         finally:
             serve.RATE_LIMIT_MAX, serve.RATE_LIMIT_WINDOW = old_max, old_win
             serve._rate_hits.clear()
+
+    def test_client_ip_trusted_proxy_and_ipv6_bucketing(self):
+        self.assertEqual(serve._client_ip('198.51.100.9', {'CF-Connecting-IP': '1.2.3.4'}), '198.51.100.9')
+        self.assertEqual(serve._client_ip('127.0.0.1', {'CF-Connecting-IP': '1.2.3.4'}), '1.2.3.4')
+        self.assertEqual(serve._client_ip('::1', {'CF-Connecting-IP': '2001:db8:abcd:12::1'}), '2001:db8:abcd:12::/64')
+        self.assertEqual(serve._client_ip('2001:db8:abcd:12::1', {}), '2001:db8:abcd:12::/64')
+        self.assertEqual(len(serve._client_ip('127.0.0.1', {'CF-Connecting-IP': 'y' * 200})), 64)
+
+    def test_rate_limit_state_is_bounded_and_global_cap_works(self):
+        old = (serve.RATE_LIMIT_MAX, serve.RATE_LIMIT_WINDOW, serve.RATE_LIMIT_MAX_KEYS,
+               serve.RATE_LIMIT_GLOBAL_MAX, dict(serve._rate_hits), list(serve._rate_global))
+        try:
+            serve._rate_hits.clear(); serve._rate_global.clear()
+            serve.RATE_LIMIT_MAX, serve.RATE_LIMIT_WINDOW = 10, 60
+            serve.RATE_LIMIT_MAX_KEYS, serve.RATE_LIMIT_GLOBAL_MAX = 3, 100
+            for i in range(10):
+                self.assertTrue(serve._rate_allowed(f'10.0.0.{i}'))
+            self.assertLessEqual(len(serve._rate_hits), 3)
+            serve.RATE_LIMIT_GLOBAL_MAX = 2
+            serve._rate_global.clear(); serve._rate_hits.clear()
+            self.assertTrue(serve._rate_allowed('a'))
+            self.assertTrue(serve._rate_allowed('b'))
+            self.assertFalse(serve._rate_allowed('c'))
+        finally:
+            (serve.RATE_LIMIT_MAX, serve.RATE_LIMIT_WINDOW, serve.RATE_LIMIT_MAX_KEYS,
+             serve.RATE_LIMIT_GLOBAL_MAX, serve._rate_hits, serve._rate_global) = old
+            serve._rate_hits.clear(); serve._rate_hits.update(old[4])
+            serve._rate_global[:] = old[5]
+
+    def test_archon_read_failure_sets_cooldown_and_skips_retries(self):
+        class Fail:
+            returncode = 1
+        old = (serve._archon, serve._store_fail_until, serve.STORE_FAIL_COOLDOWN)
+        calls = {'n': 0}
+        def fake_archon(*a, **k):
+            calls['n'] += 1
+            return Fail()
+        try:
+            serve._archon = fake_archon
+            serve._store_fail_until = 0.0
+            serve.STORE_FAIL_COOLDOWN = 30
+            self.assertFalse(serve._read_store()[3])
+            self.assertFalse(serve._read_store()[3])
+            self.assertEqual(calls['n'], 1, 'cooldown should skip the second Archon read')
+        finally:
+            serve._archon, serve._store_fail_until, serve.STORE_FAIL_COOLDOWN = old
+
+    def test_handler_timeout_and_bounded_server_configured(self):
+        self.assertGreater(serve.SOCKET_TIMEOUT, 0)
+        self.assertEqual(serve.Handler.timeout, serve.SOCKET_TIMEOUT)
+        self.assertTrue(hasattr(serve, 'BoundedThreadingTCPServer'))
+
+    def test_persist_loop_clears_event_before_each_overlapping_save(self):
+        import threading
+        event = threading.Event()
+        seen = []
+
+        class StopLoop(Exception):
+            pass
+
+        def save_fn():
+            seen.append(event.is_set())
+            if len(seen) == 1:
+                event.set()          # a second POST arrives while the save runs
+            else:
+                raise StopLoop()
+
+        event.set()
+        with self.assertRaises(StopLoop):
+            serve._drain_persist_events(save_fn, event)
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(seen[0], 'event should be cleared before the first save')
+        self.assertFalse(seen[1], 'overlapping request must be cleared before the next save')
+
+    def test_daily_date_validation_rejects_future_and_impossible(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        for bad in ((today + datetime.timedelta(days=1)).isoformat(), '2099-99-99', 'not-a-date'):
+            e, err, _ = serve.sanitise_submission({'name': 'D', 'score': 1, 'dist': 1, 'daily': bad})
+            self.assertIsNone(err)
+            self.assertEqual(e.get('daily', ''), '', bad)
+        e, err, _ = serve.sanitise_submission({'name': 'D', 'score': 1, 'dist': 1, 'daily': (today - datetime.timedelta(days=1)).isoformat()})
+        self.assertIsNone(err)
+        self.assertNotEqual(e.get('daily', ''), '')
+
+    def test_merge_retains_daily_entries_beyond_global_top_50(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        entries = [{'name': f'G{i}', 'score': 1000 + i, 'dist': 100, 'ts': i} for i in range(60)]
+        entries.append({'name': 'DAILY1', 'score': 50, 'dist': 50, 'daily': today, 'ts': 99})
+        entries.append({'name': 'DAILY2', 'score': 40, 'dist': 40, 'daily': today, 'ts': 100})
+        out = serve._merge_entries(entries)
+        names = {e['name'] for e in out}
+        self.assertIn('DAILY1', names)
+        self.assertIn('DAILY2', names)
+        self.assertEqual(len([e for e in out if e['name'].startswith('G')]), 50)
+
+    def test_same_submission_id_dedups_even_with_different_score(self):
+        out = serve._merge_entries(
+            [{'name': 'A', 'score': 10, 'submission_id': 'sid1', 'ts': 1}],
+            [{'name': 'A', 'score': 99, 'submission_id': 'sid1', 'ts': 2}])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['score'], 99)
 
     def test_static_allowlist_has_no_repo_internals(self):
         for name in serve.STATIC:

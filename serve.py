@@ -25,10 +25,14 @@ import urllib.parse
 import threading
 import tempfile
 import re
+import ipaddress
+import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent
 DOC = os.environ.get('LEADERBOARD_DOC', 'leaderboard')
 MAX_ENTRIES = 50
+MAX_DAILY_ENTRIES = 25
+MAX_TOTAL_ENTRIES = MAX_ENTRIES + MAX_DAILY_ENTRIES
 MAX_BODY = 4096
 # One journal per document: a test document must never touch the live journal.
 WAL = pathlib.Path(os.environ.get(
@@ -55,6 +59,12 @@ def _env_num(name, default):
 
 RATE_LIMIT_MAX = int(_env_num('LEADERBOARD_RATE_LIMIT_MAX', 30))
 RATE_LIMIT_WINDOW = _env_num('LEADERBOARD_RATE_LIMIT_WINDOW', 60)
+RATE_LIMIT_MAX_KEYS = max(1, int(_env_num('LEADERBOARD_RATE_LIMIT_MAX_KEYS', 2048)))
+RATE_LIMIT_GLOBAL_MAX = int(_env_num('LEADERBOARD_RATE_LIMIT_GLOBAL_MAX', 600))
+SOCKET_TIMEOUT = _env_num('LEADERBOARD_SOCKET_TIMEOUT', 10)
+MAX_CONNECTIONS = max(1, int(_env_num('LEADERBOARD_MAX_CONNECTIONS', 64)))
+STORE_FAIL_COOLDOWN = _env_num('ARCHON_FAIL_COOLDOWN', 15)
+TRUSTED_PROXIES = {p.strip() for p in os.environ.get('LEADERBOARD_TRUSTED_PROXIES', '127.0.0.1,::1').split(',') if p.strip()}
 LOGGING = os.environ.get('LEADERBOARD_LOG', '1').lower() not in ('0', 'false', 'no', 'off', '')
 
 os.chdir(ROOT)
@@ -78,6 +88,8 @@ def _archon(*args, stdin=None):
 _lock = threading.Lock()          # guards _board / _board_seq / _pending
 _rate_lock = threading.Lock()
 _rate_hits = {}
+_rate_global = []
+_store_fail_until = 0.0
 _metrics = {'requests': 0, 'posts': 0, 'rejected': 0, 'rate_limited': 0, 'duplicates': 0}
 _wal_lock = threading.Lock()      # guards every read/write/trim of the WAL file
 _load_lock = threading.Lock()     # serialises store reads (the CLI is slow and lock-hungry)
@@ -85,6 +97,8 @@ _persist_lock = threading.Lock()  # serialises store writes, mirroring and WAL t
 _board = None            # {'entries': [...], 'revision': n, 'updated': ms, 'store_loaded': bool}
 _board_seq = 0           # bumped on every accepted post
 _pending = False         # True when the latest board may not be in the store yet
+_sub_lock = threading.Lock()   # serialises submission idempotency + WAL append + insert
+_seen_sids = {}          # bounded recent submission_id -> True (insertion-ordered)
 
 
 def _score(e):
@@ -107,9 +121,31 @@ def _ts(e):
         return 0
 
 
+def _today_utc():
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def _sid(e):
+    raw = e.get('submission_id') if isinstance(e, dict) else ''
+    return re.sub(r'[^A-Za-z0-9_-]', '', raw)[:64] if isinstance(raw, str) else ''
+
+
 def _key(e):
-    """Unified dedup identity: the same player with the same score is one row."""
-    return (e.get('name'), _score(e))
+    """Dedup identity: submission_id when present, else (name, score)."""
+    sid = _sid(e)
+    if sid:
+        return ('sid', sid)
+    return ('ns', e.get('name'), _score(e))
+
+
+def _remember_sid(sid):
+    """Caller must hold _lock. Keep a bounded LRU-ish set of recent ids."""
+    if not sid:
+        return
+    _seen_sids.pop(sid, None)
+    _seen_sids[sid] = True
+    while len(_seen_sids) > 512:
+        _seen_sids.pop(next(iter(_seen_sids)), None)
 
 
 def _wal_id(e):
@@ -118,7 +154,9 @@ def _wal_id(e):
 
 
 def _merge_entries(*lists):
-    """De-duplicate by (name, score), keep the newest ts, sort and trim."""
+    """De-duplicate (by submission_id, else name+score), keep newest ts, sort,
+    and retain the global top MAX_ENTRIES plus today's top MAX_DAILY_ENTRIES so
+    Daily scores are not evicted by a full global board."""
     by = {}
     for lst in lists:
         for e in lst or ():
@@ -128,8 +166,17 @@ def _merge_entries(*lists):
             prev = by.get(k)
             if prev is None or _ts(e) >= _ts(prev):
                 by[k] = e
-    out = sorted(by.values(), key=lambda e: (-_score(e), str(e.get('name') or '')))
-    return out[:MAX_ENTRIES]
+    ranked = sorted(by.values(), key=lambda e: (-_score(e), str(e.get('name') or '')))
+    chosen = ranked[:MAX_ENTRIES]
+    chosen_keys = {_key(e) for e in chosen}
+    today = _today_utc().isoformat()
+    for e in ranked:
+        if len([x for x in chosen if x.get('daily') == today]) >= MAX_DAILY_ENTRIES:
+            break
+        if e.get('daily') == today and _key(e) not in chosen_keys:
+            chosen.append(e)
+            chosen_keys.add(_key(e))
+    return chosen
 
 
 def _read_store():
@@ -138,9 +185,14 @@ def _read_store():
     Returns (entries, revision, updated, ok). ok is False when the store could
     not be read - the caller must never treat that as an empty board. A missing
     document is reported as ok=True with revision 0 (archon creates on rev 0).
-    """
+    After a failure a short circuit-breaker cooldown avoids piling requests onto
+    a slow/locked store."""
+    global _store_fail_until
+    if time.time() < _store_fail_until:
+        return [], 0, 0, False
     r = _archon('get', DOC)
     if r is None or r.returncode != 0:
+        _store_fail_until = time.time() + STORE_FAIL_COOLDOWN
         return [], 0, 0, False
     try:
         j = json.loads(r.stdout)
@@ -153,7 +205,9 @@ def _read_store():
         revision = int(j.get('revision', 0) or 0)
         updated = int(value.get('updated', 0) or 0)
     except (json.JSONDecodeError, TypeError, ValueError):
+        _store_fail_until = time.time() + STORE_FAIL_COOLDOWN
         return [], 0, 0, False
+    _store_fail_until = 0.0
     return entries, revision, updated, True
 
 
@@ -183,23 +237,34 @@ def load_board(force=False):
                 _board['store_loaded'] = True
             else:
                 _board['entries'] = _merge_entries(_board['entries'], wal)
+            for e in _board['entries']:
+                _remember_sid(_sid(e))
             return list(_board['entries']), _board['revision'], _board['updated']
 
 
 def add_entry(entry):
-    """Insert a score into the in-memory board and return (entries, updated)."""
+    """Insert a score atomically and return (entries, updated, duplicate).
+
+    The idempotency check, WAL append and in-memory insert are serialised so two
+    concurrent retries with the same submission_id can never both be accepted."""
     global _board, _board_seq
     now = int(time.time() * 1000)
     load_board()          # make sure the cache holds the stored board first
-    _append_wal(entry)    # durable before we acknowledge the post
-    with _lock:
-        if _board is None:
-            _board = {'entries': [], 'revision': 0, 'updated': 0, 'store_loaded': False}
-        entries = _merge_entries(_board['entries'], [entry])
-        _board['entries'] = entries
-        _board['updated'] = now
-        _board_seq += 1
-        return list(entries), now
+    sid = _sid(entry)
+    with _sub_lock:
+        with _lock:
+            if _board is None:
+                _board = {'entries': [], 'revision': 0, 'updated': 0, 'store_loaded': False}
+            if sid and (sid in _seen_sids or any(_sid(e) == sid for e in _board['entries'])):
+                return list(_board['entries']), _board['updated'], True
+        _append_wal(entry)    # durable before we acknowledge the post
+        with _lock:
+            entries = _merge_entries(_board['entries'], [entry])
+            _board['entries'] = entries
+            _board['updated'] = now
+            _board_seq += 1
+            _remember_sid(sid)
+            return list(entries), now, False
 
 
 def save_board():
@@ -353,7 +418,7 @@ def write_mirror(entries, updated):
     """Mirror the board into the repository so static hosts can serve it."""
     if DOC != 'leaderboard':
         return                      # never publish a test document
-    doc = {'endpoint': tunnel_endpoint(), 'updated': updated, 'entries': entries[:MAX_ENTRIES]}
+    doc = {'endpoint': tunnel_endpoint(), 'updated': updated, 'entries': entries[:MAX_TOTAL_ENTRIES]}
     try:
         _atomic_write(ROOT / 'leaderboard.json', json.dumps(doc, indent=2) + '\n')
     except OSError:
@@ -377,16 +442,23 @@ def _persist_retry_worker():
 _persist_event = threading.Event()
 
 
+def _drain_persist_events(save_fn, event):
+    """Drain coalesced persist requests. *event* is cleared before every save so a
+    request that arrives during a save triggers exactly one more save instead of
+    leaving the event permanently set (which would spin forever)."""
+    while True:
+        event.wait()
+        while True:
+            event.clear()
+            save_fn()
+            if not event.is_set():
+                break
+
+
 def _persist_loop():
     """Single coalescing persist worker: many concurrent posts collapse into
     one or two saves instead of unbounded parallel Archon writes."""
-    while True:
-        _persist_event.wait()
-        _persist_event.clear()
-        while True:
-            save_board()
-            if not _persist_event.is_set():
-                break
+    _drain_persist_events(save_board, _persist_event)
 
 
 def _start_retry_worker():
@@ -460,7 +532,16 @@ def sanitise_submission(data):
     city = city if city in VALID_CITIES else ''
     skin = skin if skin in VALID_SKINS else ''
     raw_daily = data.get('daily', '')
-    daily = raw_daily.strip() if isinstance(raw_daily, str) and re.match(r'^\d{4}-\d{2}-\d{2}$', raw_daily.strip()) else ''
+    daily = ''
+    if isinstance(raw_daily, str):
+        txt = raw_daily.strip()
+        try:
+            day = datetime.date.fromisoformat(txt)
+            today = _today_utc()
+            if today - datetime.timedelta(days=1) <= day <= today:
+                daily = txt
+        except ValueError:
+            pass
     raw_sid = data.get('submission_id', '')
     sid = re.sub(r'[^A-Za-z0-9_-]', '', raw_sid)[:64] if isinstance(raw_sid, str) else ''
     entry = {'name': name, 'score': score, 'dist': dist,
@@ -472,20 +553,49 @@ def sanitise_submission(data):
     return entry, None, 200
 
 
+def _normalise_ip(ip):
+    raw = str(ip or '').strip()
+    try:
+        addr = ipaddress.ip_address(raw)
+        if addr.version == 6:
+            return str(ipaddress.ip_network(f'{addr}/64', strict=False))
+        return str(addr)
+    except ValueError:
+        return raw[:64]
+
+
+def _client_ip(peer, headers):
+    """The client IP for rate limiting. Forwarded headers are trusted only from
+    configured loopback/proxy peers so a public client cannot spoof them."""
+    ip = str(peer or '')
+    trusted = ip in TRUSTED_PROXIES or _normalise_ip(ip) in TRUSTED_PROXIES
+    if trusted:
+        forwarded = headers.get('CF-Connecting-IP') if hasattr(headers, 'get') else None
+        if forwarded:
+            ip = forwarded
+    return _normalise_ip(ip)
+
+
 def _rate_allowed(ip):
     if RATE_LIMIT_MAX <= 0:
         return True
     now = time.time()
+    cutoff = now - RATE_LIMIT_WINDOW
     with _rate_lock:
-        hits = _rate_hits.setdefault(ip, [])
-        cutoff = now - RATE_LIMIT_WINDOW
+        _rate_global[:] = [t for t in _rate_global if t > cutoff]
+        if RATE_LIMIT_GLOBAL_MAX > 0 and len(_rate_global) >= RATE_LIMIT_GLOBAL_MAX:
+            return False
+        hits = _rate_hits.get(ip)
+        if hits is None:
+            if len(_rate_hits) >= RATE_LIMIT_MAX_KEYS:
+                _rate_hits.pop(next(iter(_rate_hits)), None)
+            hits = []
+            _rate_hits[ip] = hits
         hits[:] = [t for t in hits if t > cutoff]
         if len(hits) >= RATE_LIMIT_MAX:
             return False
         hits.append(now)
-        if len(_rate_hits) > 500:
-            for k in [k for k, v in _rate_hits.items() if not v or v[-1] <= cutoff]:
-                _rate_hits.pop(k, None)
+        _rate_global.append(now)
         return True
 
 
@@ -511,6 +621,7 @@ STATIC = {
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = 'MIDNIGHTRUN'
+    timeout = SOCKET_TIMEOUT
 
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
@@ -588,7 +699,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path != '/api/leaderboard':
             return self.send_error(404)
         _bump_metric('posts')
-        ip = self.headers.get('CF-Connecting-IP') or self.client_address[0]
+        ip = _client_ip(self.client_address[0] if self.client_address else '', self.headers)
         if not _rate_allowed(ip):
             _bump_metric('rate_limited')
             _bump_metric('rejected')
@@ -610,25 +721,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if err:
             _bump_metric('rejected')
             return self._json({'ok': False, 'error': err}, code)
-        # idempotent replays: the same submission_id never creates a second row
-        sid = entry.get('submission_id')
-        if sid:
-            load_board()
-            duplicate = None
-            with _lock:
-                if _board:
-                    for e in _board['entries']:
-                        if e.get('submission_id') == sid:
-                            _metrics['duplicates'] = _metrics.get('duplicates', 0) + 1
-                            duplicate = {'ok': True, 'entries': list(_board['entries']),
-                                         'updated': _board['updated'], 'duplicate': True}
-                            break
-            if duplicate is not None:
-                return self._json(duplicate)
-        entries, now = add_entry(entry)
+        entries, now, duplicate = add_entry(entry)
+        if duplicate:
+            _bump_metric('duplicates')
+            return self._json({'ok': True, 'entries': entries, 'updated': now, 'duplicate': True})
         # the archon write and the git publish are slow: do them in the background
         _persist_worker()
         return self._json({'ok': True, 'entries': entries, 'updated': now})
+
+
+class BoundedThreadingTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, handler, max_connections=None):
+        self._sem = threading.BoundedSemaphore(max_connections or MAX_CONNECTIONS)
+        super().__init__(server_address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(blocking=False):
+            try:
+                request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
 
 
 def main():
@@ -637,7 +765,7 @@ def main():
     # Load the store and replay the journal in the background (store first!).
     threading.Thread(target=_startup_sync, daemon=True).start()
     socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.ThreadingTCPServer(('0.0.0.0', port), Handler) as httpd:
+    with BoundedThreadingTCPServer(('0.0.0.0', port), Handler) as httpd:
         httpd.daemon_threads = True
         print(f'MIDNIGHT RUN serving {ROOT} on http://0.0.0.0:{port}', flush=True)
         httpd.serve_forever()
