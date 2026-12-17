@@ -6,3 +6,7 @@ TUNNEL_URL.txt
 .DS_Store
 node_modules/
 leaderboard.wal.jsonl
+
+# python bytecode
+__pycache__/
+*.pyc

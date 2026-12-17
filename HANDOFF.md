@@ -15,9 +15,10 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 * **How it is verified**: `node test/run.mjs` drives the real game in headless Chrome; CI runs it and
   **blocks the deploy if it fails**. `agy --model gemini-4-neon-high` is used as an independent reviewer.
 * **Right now**: the game, the CI, the Pages deploy, the releases, the versioning and the leaderboard
-  service all work. The full suite is green: **47 passed, 0 failed** (desktop + phone + landscape +
-  short-portrait + WebGL-unavailable + leaderboard service). Four independent `agy` review rounds
-  have been run and every BLOCKER/MAJOR fixed.
+  service all work. The full suite is green: **63 passed, 0 failed** (static + Python service unit +
+  42 desktop + 3 phone + landscape + short-portrait + WebGL-unavailable + perf probe + 12 service).
+  Four independent `agy` review rounds have been run and every BLOCKER/MAJOR fixed. All issues in
+  the backlog (#7–#26) are implemented and closed **except #8**, the manual physical-device pass.
 
 ---
 
@@ -32,14 +33,14 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 | km/h ↔ mph, callsign, audio/bloom toggles, persistence (`localStorage` key `mr.save.v2`) | working |
 | 5 car skins, 4 cities, unlocked by distance travelled | working |
 | Global leaderboard: `serve.py` API → **archon** durable state store → mirrored to `leaderboard.json` → served by Pages | working, with a write-ahead journal (`leaderboard.wal.jsonl`) so an acknowledged score survives a restart |
-| CI: static validation → 26 browser tests → build → Pages deploy → tag/release → auto version-bump PR | green on `main` |
-| Releases | v1.0.0 … v1.0.3, each with `index.html` attached |
+| CI: validation + Python unit + browser/viewport/perf/service tests → build → Pages deploy → tag/release → auto version-bump PR | green on `main` |
+| Releases | v1.0.0 … v1.0.5, each with `index.html` attached |
 
 ### Open
-**Nothing known.** The full suite is green: **47 passed, 0 failed**
-(`node test/run.mjs --api` — static + 32 desktop tests + 2 phone + landscape + short-portrait +
-WebGL-unavailable + 9 leaderboard-service tests). Reviewer rounds 3 and 4 (this stretch) found and
-all fixes are landed:
+**Nothing known.** The full suite is green: **63 passed, 0 failed**
+(`node test/run.mjs --api` — static + Python service unit tests + 42 desktop + 3 phone + landscape +
+short-portrait + WebGL-unavailable + perf probe + 12 leaderboard-service tests). Reviewer rounds 3
+and 4 found and all fixes are landed:
 * **Leaderboard service**: WAL is scoped per `LEADERBOARD_DOC`; startup loads Archon *before*
   replaying the WAL; `save_board()` merges store + latest + journal under `_persist_lock` and
   refreshes the in-memory board from the merge; transient store failures never lock the cache;
@@ -59,11 +60,17 @@ all fixes are landed:
   Archon persistence; reset-confirmation, city-rebuild, paused-hotkeys and touch-release
   assertions are now real.
 
-The suite takes **≈8–10 min** on this host; the CI runner does it in ~2 min.
+The suite takes **≈10–11 min** on this host; the CI runner does it in ~2 min.
 
-Implemented from the GitHub backlog (#7, #13, #14, #19, #20, #24): random default callsigns,
-leaderboard city/skin filters + your-rank row + badges, save export/import, Gamepad API support,
-background auto-pause + unload guard. Remaining backlog items are tracked as GitHub issues #8–#26.
+Implemented from the GitHub backlog (closed #7, #9–#20, #21–#26): random default callsigns,
+daily seeded runs + Daily board tab, deterministic boost strips, missions with score rewards,
+personal-best ghost replay, leaderboard filters/rank/badges, service sanity bounds + idempotent
+`submission_id` + per-IP rate limiting + `/api/health` + logging/metrics, offline submission queue,
+first-run touch tutorial + handedness + steering sensitivity, master/music volume sliders +
+reduce-motion, Gamepad API, background auto-pause + unload guard, weather/sky distance progression,
+adaptive music intensity + per-skin engine voices, photo capture + refreshed landing screenshot,
+save export/import, Python unit tests for `serve.py`, and the adaptive-quality cooldown plus
+`test/perf-probe.mjs`. **Remaining open issue: #8 (manual real-device verification).**
 
 ---
 
@@ -146,6 +153,18 @@ nohup /usr/local/bin/cloudflared tunnel --url http://localhost:8090 > /tmp/cloud
 
 ---
 
+### Performance probe
+```bash
+node test/perf-probe.mjs            # desktop 640x360 + phone 412x689, ~5s each
+node test/perf-probe.mjs --quick    # desktop only, ~3s (also run by `test/run.mjs`)
+```
+It reports software-rendered rAF FPS, synchronous script/render time per frame, adaptive
+`resScale`, canvas size and WebGL errors. Baseline on this shared SwiftShader host (load ~19):
+`scriptMsPerFrame` ≈ 2.5–9 ms, rAF `avgFps` ≈ 0.5–1.8 (software GPU is the limit), `glError` 0,
+no console errors. The probe asserts only catastrophic thresholds (`scriptMsPerFrame ≤ 50`,
+frames progress, no GL/console errors) so a busy host cannot make it flaky. Adaptive resolution
+now has a 3 s cooldown and 34/58 FPS hysteresis so it cannot thrash.
+
 ## 4. Known issues and how to reproduce them
 
 ### Test-suite gotchas (cost a lot of time — do not repeat them)
@@ -187,13 +206,13 @@ nohup /usr/local/bin/cloudflared tunnel --url http://localhost:8090 > /tmp/cloud
 
 ## 5. Next steps (in priority order)
 
-1. **Verify on a real phone**: open the live URL (or the tunnel URL in `TUNNEL_URL.txt`), check the
-   pause button, the settings panel, the unit toggle, a skin/city unlock and a leaderboard submission
-   from a second device. Headless phone/landscape/short-portrait suites and real CDP pointer clicks
-   are green, but no physical device has been used yet.
-2. **Play it on a desktop** briefly as well.
+1. **Verify on a real phone (#8)**: open the live URL (or the tunnel URL in `TUNNEL_URL.txt`), check the
+   pause button, the settings panel, the unit toggle, a skin/city unlock, daily run, touch tutorial,
+   ghost, and a leaderboard submission from a second device. Headless phone/landscape/short-portrait
+   suites and real CDP pointer clicks are green, but no physical device has been used yet.
+2. **Play it on a desktop** briefly as well (gamepad, photo key F, volume/reduce-motion).
 3. Optional polish: HUD "Best" is metres-only; the leaderboard has no device/region label;
-   `?debug=1` is developer-facing.
+   crash-screen instant replay (the optional follow-up noted on #23); `?debug=1` documentation.
 * Note: the live Archon `leaderboard` document was already empty when this stretch began (an earlier
   startup-WAL overwrite); it could not be recovered. The current code cannot repeat it, and the
   polluted test entries were removed from the local WAL.
