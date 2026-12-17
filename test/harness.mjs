@@ -34,7 +34,7 @@ export async function launch({ width = 1024, height = 576, mobile = false, port 
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   let list = null;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 160; i++) {
     try {
       const r = await fetch(`http://127.0.0.1:${port}/json/list`);
       list = await r.json();

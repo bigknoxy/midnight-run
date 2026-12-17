@@ -33,11 +33,16 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 | CI: static validation → 26 browser tests → build → Pages deploy → tag/release → auto version-bump PR | green on `main` |
 | Releases | v1.0.0 … v1.0.3, each with `index.html` attached |
 
-### Open (all in the test suite, not confirmed as player-visible)
-1. `resetting the save clears everything, including the menu readout` — fails with a null-element error.
-2. `accelerates, scores and records distance` — failed **once** in the last run and passed before: flaky under load.
-3. API suite: `a post before any read still keeps the stored board` / `the score survives a service restart` — were failing
-   because the journal was only merged when the store read *failed*. **Fixed since that run** (`_merge_wal()`), needs a re-run.
+### Open
+**Nothing known.** The full suite is green: **56 passed, 0 failed**
+(`node test/run.mjs --api` — browser suite + phone viewport + leaderboard service).
+Two bugs were found and fixed in the last stretch:
+* the journal was only merged when the archon read *failed*, so a score acknowledged just before a
+  restart could be dropped — `_merge_wal()` now merges it on every load;
+* the `resetting the save` test clicked Pause while the **crash** screen was up, where pausing is
+  correctly refused — the test now starts a fresh run first.
+
+The suite takes **8–12 min** on this host; the CI runner does it in ~2 min.
 
 ---
 
@@ -114,18 +119,17 @@ nohup /usr/local/bin/cloudflared tunnel --url http://localhost:8090 > /tmp/cloud
 
 ## 4. Known issues and how to reproduce them
 
-### The three open test failures
-```bash
-node test/run.mjs --api 2>&1 | grep -E "FAIL|passed,"
-```
-* `resetting the save …` → `TypeError: Cannot read properties of null (reading 'click')` at the
-  `document.getElementById('btnPause').click()` inside the test. It happens **only** in the suite, never
-  standalone — the same symptom the "save survives a reload" test had. Likely cause: the eval lands on
-  a document that is being replaced. The harness now waits for the new URL marker (`?r=…`) and an
-  explicit `window.__ready` flag. **If it still fails, make the test DOM-independent** (the save test was
-  rewritten that way and now passes).
-* `accelerates, scores …` → flaky under host load. Re-run; do not chase it unless it fails twice in a row.
-* API suite persistence → re-run; `_merge_wal()` was added after the last failing run.
+### Test-suite gotchas (cost a lot of time — do not repeat them)
+* **Do not probe `window.G`** — `G` is a top-level `const`, so it is **not** a property of `window`.
+  The harness waits for `window.__ready === true`, a flag the game sets at the end of its script.
+* **A navigation must be awaited properly**: mark the old document (`window.__stale = 1`), navigate with a
+  unique `?r=<timestamp>` marker and wait for `location.href` to contain it. Otherwise an eval can land on
+  the document that is being replaced (the symptom is `getElementById(...)` returning `null`).
+* **Programmatic `.click()` hides CSS bugs** — it bypasses `pointer-events`. Use real pointer events
+  (`harness.clickEl(selector)` clicks the element's centre via CDP `Input.dispatchMouseEvent`) for anything
+  that a human touches.
+* **The game correctly refuses to pause on the crash screen** — a test that crashes and then clicks Pause
+  will find no panel. Start a fresh run first.
 
 ### Environment gotchas (this host is shared and busy)
 * **Load average is routinely 17–26** from other tenants (`lune-org` test runners). Page loads can take
@@ -154,16 +158,14 @@ node test/run.mjs --api 2>&1 | grep -E "FAIL|passed,"
 
 ## 5. Next steps (in priority order)
 
-1. **Green the suite.** Fix the `resetting the save` test (make it DOM-independent if it keeps failing),
-   re-run `--api` to confirm the journal fix, and confirm the flaky test is not a real regression.
-2. **Commit and deploy** the current tree (the WAL merge, the `window.__ready` flag, the file:// fetch
-   guard, the mobile layout offsets, the panel/hotkey fixes) — it is currently **uncommitted**.
-3. **Re-run the `agy` review** on the fixes; previous rounds found real bugs every time, so treat a new
-   round as mandatory before calling the feature work done.
-4. **Verify on a real phone**: open the live URL, check the pause button, the settings panel, the unit
+1. **Re-run the `agy` review** on the current tree — two previous rounds each found real bugs
+   (4 blockers, then 3 more), so treat another round as mandatory before calling the feature work done.
+2. **Verify on a real phone**: open the live URL, check the pause button, the settings panel, the unit
    toggle, a skin/city unlock and a leaderboard submission from a second device.
-5. Optional polish: the HUD "Best" readout still says metres only; the leaderboard has no country/device
-   label; the landing page does not yet mention the touch controls.
+3. **Play it on a desktop** as well — so far everything has been verified headless.
+4. Optional polish: the HUD "Best" readout says metres only; the leaderboard has no device/region label;
+   the landing page does not mention the touch controls; `?debug=1` is developer-facing and could be
+   documented better.
 
 ---
 

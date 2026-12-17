@@ -403,7 +403,10 @@ export const suite = [
         G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
         update(1/60);
         const before={scores:SAVE.scores.length,best:SAVE.best.dist,tag:document.getElementById('best').textContent};
-        document.getElementById('btnPause').click();
+        // the crash screen cannot be paused: start a fresh run first
+        window.__start();
+        const pauseBtn=document.getElementById('btnPause');
+        pauseBtn.click();
         document.querySelector('[data-act="settings"]').click();
         document.querySelector('[data-act="reset"]').click();   // first click arms it
         const armed=document.getElementById('panelCard').textContent.indexOf('RESET')>=0;
