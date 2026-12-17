@@ -108,6 +108,14 @@ Save the prompt to a file first so it can be re-run verbatim.
 Push to `main` → CI validates → builds `site/` → deploys to Pages → tags a release → opens a
 version-bump PR. The release job skips commits whose message contains `chore: sync leaderboard`.
 
+**Merging the version-bump PR needs `--admin`:**
+```bash
+gh pr merge <n> --squash --admin --delete-branch
+```
+The bump PR is opened by `github-actions`, and a PR run cannot approve itself, so GitHub parks those
+runs as `action_required` and reports *no checks*. The admin bypass exists precisely for this, and it
+is why the branch protection is configured with `enforce_admins: false`.
+
 ### Local services
 ```bash
 python3 serve.py                                   # :8090 static + leaderboard API
