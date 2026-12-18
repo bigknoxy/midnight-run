@@ -27,6 +27,8 @@ import tempfile
 import re
 import ipaddress
 import datetime
+import gzip
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent
 DOC = os.environ.get('LEADERBOARD_DOC', 'leaderboard')
@@ -70,8 +72,15 @@ MAX_CONNECTIONS = max(1, int(_env_num('LEADERBOARD_MAX_CONNECTIONS', 64)))
 STORE_FAIL_COOLDOWN = _env_num('ARCHON_FAIL_COOLDOWN', 15)
 TRUSTED_PROXIES = {p.strip() for p in os.environ.get('LEADERBOARD_TRUSTED_PROXIES', '127.0.0.1,::1').split(',') if p.strip()}
 LOGGING = os.environ.get('LEADERBOARD_LOG', '1').lower() not in ('0', 'false', 'no', 'off', '')
+_metrics = {'requests': 0, 'posts': 0, 'rejected': 0, 'rate_limited': 0, 'duplicates': 0,
+            'wal_errors': 0, 'git_ok': 0, 'git_err': 0, 'last_persist_ok': 1}
 
-os.chdir(ROOT)
+
+def _log_err(msg):
+    try:
+        print('MIDNIGHT RUN error: ' + str(msg), file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 
 ARCHON_TIMEOUT = float(os.environ.get('ARCHON_TIMEOUT', '25'))
@@ -155,7 +164,6 @@ def _store_put(rev, payload):
             return _Result(0)
     r = _archon('put', DOC, '--if-revision', str(rev), stdin=json.dumps(payload))
     return r if r is not None else _Result(1)
-_metrics = {'requests': 0, 'posts': 0, 'rejected': 0, 'rate_limited': 0, 'duplicates': 0}
 _wal_lock = threading.Lock()      # guards every read/write/trim of the WAL file
 _load_lock = threading.Lock()     # serialises store reads (the CLI is slow and lock-hungry)
 _persist_lock = threading.Lock()  # serialises store writes, mirroring and WAL trimming
@@ -321,7 +329,8 @@ def add_entry(entry):
                 _board = {'entries': [], 'revision': 0, 'updated': 0, 'store_loaded': False}
             if sid and (sid in _seen_sids or any(_sid(e) == sid for e in _board['entries'])):
                 return list(_board['entries']), _board['updated'], True
-        _append_wal(entry)    # durable before we acknowledge the post
+        if not _append_wal(entry):    # durable before we acknowledge the post
+            raise OSError('could not write leaderboard journal')
         with _lock:
             entries = _merge_entries(_board['entries'], [entry])
             _board['entries'] = entries
@@ -374,6 +383,7 @@ def save_board():
                 with _lock:
                     # only clear the pending flag if no newer post arrived
                     _pending = _board_seq != latest_seq
+                    _metrics['last_persist_ok'] = 0 if _pending else 1
                 persisted = True
                 break
             time.sleep(0.3)
@@ -382,6 +392,7 @@ def save_board():
                 latest = list(_board['entries']) if _board else current
                 latest_updated = _board['updated'] if _board else updated
                 _pending = True
+                _metrics['last_persist_ok'] = 0
             # keep the static mirror current even while the store is unavailable
             write_mirror(latest, latest_updated)
             return False
@@ -418,8 +429,12 @@ def _append_wal(entry):
                 f.write(json.dumps(entry) + '\n')
                 f.flush()
                 os.fsync(f.fileno())
-        except OSError:
-            pass
+            return True
+        except OSError as exc:
+            with _lock:
+                _metrics['wal_errors'] = _metrics.get('wal_errors', 0) + 1
+            _log_err('WAL append failed: %s' % exc)
+            return False
 
 
 def _trim_wal(snapshot):
@@ -448,8 +463,10 @@ def _trim_wal(snapshot):
                 keep.append(line)
         try:
             _atomic_write(WAL, '\n'.join(keep) + ('\n' if keep else ''))
-        except OSError:
-            pass
+        except OSError as exc:
+            with _lock:
+                _metrics['wal_errors'] = _metrics.get('wal_errors', 0) + 1
+            _log_err('WAL trim failed: %s' % exc)
 
 
 def _atomic_write(path, text):
@@ -485,8 +502,8 @@ def write_mirror(entries, updated):
     doc = {'endpoint': tunnel_endpoint(), 'updated': updated, 'entries': entries[:MAX_TOTAL_ENTRIES]}
     try:
         _atomic_write(ROOT / 'leaderboard.json', json.dumps(doc, indent=2) + '\n')
-    except OSError:
-        pass
+    except OSError as exc:
+        _log_err('mirror write failed: %s' % exc)
 
 
 _last_commit = 0.0
@@ -543,6 +560,9 @@ def _startup_sync():
         save_board()
 
 
+_commit_lock = threading.Lock()
+
+
 def _commit_worker():
     """Push the mirrored board to the repository, at most every few minutes."""
     global _last_commit
@@ -553,18 +573,41 @@ def _commit_worker():
         if now - _last_commit < COMMIT_EVERY:
             return
         _last_commit = now
+    if not _commit_lock.acquire(blocking=False):
+        return                      # another push is already running
     try:
-        subprocess.run(['git', 'add', '--', 'leaderboard.json'], cwd=str(ROOT), capture_output=True, timeout=20)
-        st = subprocess.run(['git', 'status', '--porcelain', '--', 'leaderboard.json'],
-                            cwd=str(ROOT), capture_output=True, text=True, timeout=20)
+        def run(args, timeout):
+            r = subprocess.run(args, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout)
+            if r.returncode != 0:
+                _log_err('git %s failed: %s' % (' '.join(args[:2]), (r.stderr or r.stdout or '').strip()[:300]))
+            return r
+        run(['git', 'add', '--', 'leaderboard.json'], 20)
+        st = run(['git', 'status', '--porcelain', '--', 'leaderboard.json'], 20)
         if not st.stdout.strip():
             return
-        subprocess.run(['git', 'commit', '-m', 'chore: sync leaderboard', '--', 'leaderboard.json'],
-                       cwd=str(ROOT), capture_output=True, timeout=30)
-        subprocess.run(['git', 'push', 'origin', 'HEAD:main'],
-                       cwd=str(ROOT), capture_output=True, timeout=60)
-    except Exception:
-        pass
+        if run(['git', 'commit', '-m', 'chore: sync leaderboard', '--', 'leaderboard.json'], 30).returncode != 0:
+            with _lock:
+                _metrics['git_err'] = _metrics.get('git_err', 0) + 1
+            return
+        run(['git', 'fetch', 'origin', 'main'], 45)
+        rb = run(['git', 'rebase', 'origin/main'], 45)
+        if rb.returncode != 0:
+            run(['git', 'rebase', '--abort'], 20)
+            with _lock:
+                _metrics['git_err'] = _metrics.get('git_err', 0) + 1
+            return
+        pushed = run(['git', 'push', 'origin', 'HEAD:main'], 60)
+        with _lock:
+            if pushed.returncode == 0:
+                _metrics['git_ok'] = _metrics.get('git_ok', 0) + 1
+            else:
+                _metrics['git_err'] = _metrics.get('git_err', 0) + 1
+    except Exception as exc:
+        _log_err('commit worker failed: %s' % exc)
+        with _lock:
+            _metrics['git_err'] = _metrics.get('git_err', 0) + 1
+    finally:
+        _commit_lock.release()
 
 
 def sanitise_submission(data):
@@ -677,7 +720,6 @@ STATIC = {
     '/midnight-run.html': ('index.html', 'text/html; charset=utf-8'),
     '/landing.html': ('landing.html', 'text/html; charset=utf-8'),
     '/README.md': ('README.md', 'text/markdown; charset=utf-8'),
-    '/HANDOFF.md': ('HANDOFF.md', 'text/markdown; charset=utf-8'),
     '/CHANGELOG.md': ('CHANGELOG.md', 'text/markdown; charset=utf-8'),
     '/docs/screenshot.jpg': ('docs/screenshot.jpg', 'image/jpeg'),
 }
@@ -690,6 +732,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
         self.send_header('Pragma', 'no-cache')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                         "img-src 'self' data: blob:; connect-src 'self' http: https:; object-src 'none'; frame-ancestors 'none'")
         super().end_headers()
 
     def log_message(self, fmt, *a):
@@ -717,9 +765,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = (ROOT / rel).read_bytes()
         except OSError:
             return self.send_error(404)
+        gz = ctype.startswith('text/html') and 'gzip' in (self.headers.get('Accept-Encoding') or '')
+        if gz:
+            data = gzip.compress(data, 6)
         self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(data)))
+        if gz:
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Vary', 'Accept-Encoding')
         self.end_headers()
         self.wfile.write(data)
 
@@ -747,12 +801,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/api/health':
             with _lock:
                 b = _board
-                data = {'ok': True, 'doc': DOC,
+                pending = bool(_pending)
+                loaded = bool(b and b.get('store_loaded'))
+                data = {'ok': loaded and not pending, 'doc': DOC, 'store': STORE,
                         'entries': len(b['entries']) if b else 0,
-                        'store_loaded': bool(b and b.get('store_loaded')),
+                        'store_loaded': loaded,
                         'revision': b['revision'] if b else 0,
-                        'pending': bool(_pending), 'metrics': dict(_metrics)}
-            return self._json(data)
+                        'pending': pending, 'metrics': dict(_metrics)}
+            return self._json(data, 200 if data['ok'] else 503)
         if path in STATIC:
             rel, ctype = STATIC[path]
             return self._serve_static(rel, ctype)
@@ -806,7 +862,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if err:
             _bump_metric('rejected')
             return self._json({'ok': False, 'error': err}, code)
-        entries, now, duplicate = add_entry(entry)
+        try:
+            entries, now, duplicate = add_entry(entry)
+        except OSError as exc:
+            _bump_metric('rejected')
+            _log_err('post not durable: %s' % exc)
+            return self._json({'ok': False, 'error': 'storage unavailable'}, 503)
         if duplicate:
             _bump_metric('duplicates')
             return self._json({'ok': True, 'entries': entries, 'updated': now, 'duplicate': True})
@@ -845,6 +906,7 @@ class BoundedThreadingTCPServer(socketserver.ThreadingTCPServer):
 
 
 def main():
+    os.chdir(ROOT)
     port = int(os.environ.get('PORT', '8090'))
     _start_retry_worker()
     # Load the store and replay the journal in the background (store first!).

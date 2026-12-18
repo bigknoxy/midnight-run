@@ -265,6 +265,13 @@ class ServeUnitTests(unittest.TestCase):
                 self.assertEqual(req('HEAD', '/index.html')[0], 200)
                 self.assertEqual(req('GET', '/serve.py')[0], 404)
                 self.assertEqual(req('GET', '/.git/HEAD')[0], 404)
+                self.assertEqual(req('GET', '/HANDOFF.md')[0], 404)
+                self.assertEqual(hdr.get('X-Content-Type-Options'), 'nosniff')
+                self.assertEqual(hdr.get('X-Frame-Options'), 'DENY')
+                self.assertIn('Content-Security-Policy', hdr)
+                hst, hbody, _ = req('GET', '/api/health')
+                self.assertEqual(hst, 200)
+                hj = json.loads(hbody); self.assertTrue(hj['ok']); self.assertIn('metrics', hj)
                 self.assertEqual(req('POST', '/api/leaderboard', 'not json', {'Content-Type': 'application/json'})[0], 400)
                 self.assertEqual(req('POST', '/api/leaderboard', json.dumps({'name': 'H', 'score': 1, 'dist': 1}),
                                      {'Content-Type': 'application/json'})[0], 200)

@@ -15,10 +15,10 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 * **How it is verified**: `node test/run.mjs` drives the real game in headless Chrome; CI runs it and
   **blocks the deploy if it fails**. `agy --model gemini-4-neon-high` is used as an independent reviewer.
 * **Right now**: the game, the CI, the Pages deploy, the releases, the versioning and the leaderboard
-  service all work. The full suite is green: **80 passed, 0 failed** (static + Python service unit +
-  55 desktop + 3 phone + landscape + short-portrait + 320px + WebGL-unavailable + perf probe + 12 service).
+  service all work. The full suite is green: **83 passed, 0 failed** (static + Python service unit +
+  58 desktop + 3 phone + landscape + short-portrait + 320px + WebGL-unavailable + perf probe + 12 service).
   Four independent `agy` review rounds have been run and every BLOCKER/MAJOR fixed. All issues in
-  the backlog (#7–#26) are implemented and closed **except #8**, the manual physical-device pass.
+  the backlog (#7–#50) are implemented and closed **except #8**, the manual physical-device pass.
 
 ---
 
@@ -37,8 +37,8 @@ Written at the end of a long session; the work is **mid-flight** (see §1).
 | Releases | v1.0.0 … v1.0.5, each with `index.html` attached |
 
 ### Open
-**Nothing known.** The full suite is green: **80 passed, 0 failed**
-(`node test/run.mjs --api` — static + Python service unit tests + 55 desktop + 3 phone + landscape +
+**Nothing known.** The full suite is green: **83 passed, 0 failed**
+(`node test/run.mjs --api` — static + Python service unit tests + 58 desktop + 3 phone + landscape +
 short-portrait + 320px + WebGL-unavailable + perf probe + 12 leaderboard-service tests). Reviewer rounds 3
 and 4 found and all fixes are landed:
 * **Leaderboard service**: WAL is scoped per `LEADERBOARD_DOC`; startup loads Archon *before*
@@ -70,14 +70,18 @@ first-run touch tutorial + handedness + steering sensitivity, master/music volum
 reduce-motion, Gamepad API, background auto-pause + unload guard, weather/sky distance progression,
 adaptive music intensity + per-skin engine voices, photo capture + refreshed landing screenshot,
 save export/import, Python unit tests for `serve.py`, and the adaptive-quality cooldown plus
-`test/perf-probe.mjs`. **Remaining open issue: #8 (manual real-device verification).**
+`test/perf-probe.mjs`. **Remaining open issue: #8 (manual real-device verification).** P2/P3 items #43–#48 are now also completed: `src/` module split + zero-dep build + expanded validation, tiered/career-reward missions + Garage + cycling atmosphere/city differences, ghost pace HUD/compacted storage/daily separation, HUD/boost/gamepad/audio/landing polish, serve ops hardening, and van traffic archetype.
 
 ---
 
 ## 2. Repository layout
 
 ```
-index.html            THE GAME — the entire artefact, ~2900 lines: CSS, HUD markup, GLSL, game code
+index.html            THE GAME — generated single-file artefact (do not edit by hand; edit src/ and run tools/build.py)
+src/template.html     HTML shell with {{STYLE}} / {{SCRIPT}} placeholders
+src/style.css         all game CSS
+src/js/*.js           ordered authored JS modules (math, device, save, GL, mesh, world, input, traffic, audio, update, panels, HUD, render, loop)
+tools/build.py        zero-dependency bundler: src/ -> index.html (`--check` verifies sync)
 landing.html          landing page deployed at /
 serve.py              no-cache static server + leaderboard API (GET/POST /api/leaderboard)
 leaderboard.json      mirrored global board (static hosts read this)
@@ -113,12 +117,15 @@ HANDOFF.md            this file
 
 ## 3. Tooling and how to use it
 
-### Run the tests
+### Build + run the tests
 ```bash
 cd /root/code/midnight-run
-node test/run.mjs            # static validation + browser suite + phone viewport
-node test/run.mjs --api      # also the leaderboard service suite (skipped if archon is missing)
+python3 tools/build.py            # rebuild index.html from src/
+python3 tools/build.py --check    # CI/validation verifies the artifact is in sync
+node test/run.mjs --api           # static validation + browser/viewports + perf probe + HTTP/service tests
 ```
+`serve.py` supports `LEADERBOARD_STORE=archon|file|memory`; the API suite now uses the file store and needs no
+Archon CLI, so CI runs `--api` on every push.
 The suite takes **≈12–15 min** on this host (SwiftShader software rendering). It writes a page screenshot
 with `test/cdp.mjs` and can dump the canvas with `window.__png()`.
 

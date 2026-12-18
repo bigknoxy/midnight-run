@@ -175,17 +175,17 @@ export const suite = [
       const r = await p.evaluate(`(function(){
         window.__start();
         document.getElementById('btnPause').click();
-        document.querySelector('[data-act="settings"]').click();
+        document.querySelector('[data-act="garage"]').click();
         const skins=[...document.querySelectorAll('[data-act="skin"]')];
         const cities=[...document.querySelectorAll('[data-act="city"]')];
         const before={skin:SAVE.skin,city:SAVE.city,fog:FOG_COL.slice()};
         skins[2].click();                       // locked at 0 m travelled
         const afterLock={skin:SAVE.skin};
         SAVE.totals.dist=40000; persist();       // unlock everything
-        renderPanel('settings');
+        renderPanel('garage');
         document.querySelectorAll('[data-act="skin"]')[3].click();
         const afterSkin={skin:SAVE.skin,body:CAR_BLACK.slice()};
-        renderPanel('settings');
+        renderPanel('garage');
         document.querySelectorAll('[data-act="city"]')[2].click();
         const afterCity={city:SAVE.city,fog:FOG_COL.slice()};
         document.querySelector('[data-act="close"]').click();
@@ -532,7 +532,7 @@ export const suite = [
         window.__start();
         SAVE.totals.dist=40000; persist();
         document.getElementById('btnPause').click();
-        document.querySelector('[data-act="settings"]').click();
+        document.querySelector('[data-act="garage"]').click();
         const beforeSigns=world.signs.length;
         const beforeCity=SAVE.city;
         const beforeFog=FOG_COL.slice();
@@ -863,6 +863,62 @@ export const suite = [
     }
   },
   {
+    name: 'HUD clarity, boost strip contrast, gamepad full flow and best chain work',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start({seed:0x2f6e2b1});
+        updateHUD(0);
+        const bestLabel=document.getElementById('bestLbl').textContent;
+        window.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyC',bubbles:true}));
+        window.dispatchEvent(new KeyboardEvent('keyup',{code:'KeyC',bubbles:true}));
+        updateHUD(0);
+        const camLabel=document.getElementById('camLabel').textContent;
+        // warning changes at depleted threshold
+        G.car.boost=20; updateHUD(0); const lowWarn=document.getElementById('warn').textContent;
+        G.car.boost=5; updateHUD(0); const lowWarn2=document.getElementById('warn').textContent;
+        // best chain recorded and persisted; crash summary shows it
+        G.combo=4; G.traffic.length=0;
+        G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const bestCombo=SAVE.best.combo, crashExtra=document.getElementById('crashExtra').textContent;
+        const storedCombo=JSON.parse(localStorage.getItem('mr.save.v2')||'{}').best.combo;
+        // boost strips are cyan/magenta and swept trigger works at high speed
+        window.__start({seed:0x2f6e2b1}); G.traffic.length=0;
+        world.boosts.length=0; const B={z:G.car.z+3,lat:G.car.lat,hit:false}; world.boosts.push(B);
+        G.car.speed=100; G.car.boost=50; G.bonus=0;
+        G.car.lat=G.car.lat;
+        update(1/60);
+        const sweptHit=B.hit, bonus=G.bonus;
+        // gamepad: A starts from menu, Y cycles camera, Start pauses
+        const orig=navigator.getGamepads;
+        const pad={connected:true,axes:[0,0,0,0],buttons:[]}; for(let i=0;i<17;i++)pad.buttons[i]={pressed:false,value:0};
+        Object.defineProperty(navigator,'getGamepads',{configurable:true,value:()=>[pad]});
+        let startedFromPad=false, camChanged=false, pausedFromPad=false;
+        try{
+          toMenu();
+          pad.buttons[0]={pressed:true,value:1}; frame(1/60); pad.buttons[0]={pressed:false,value:0}; frame(1/60);
+          startedFromPad=G.state==='play';
+          const cam0=G.camMode; pad.buttons[3]={pressed:true,value:1}; frame(1/60); pad.buttons[3]={pressed:false,value:0}; frame(1/60);
+          camChanged=G.camMode!==cam0;
+          pad.buttons[9]={pressed:true,value:1}; frame(1/60); pad.buttons[9]={pressed:false,value:0}; frame(1/60);
+          pausedFromPad=G.paused;
+        }finally{Object.defineProperty(navigator,'getGamepads',{configurable:true,value:orig});}
+        return {bestLabel,camLabel,lowWarn,lowWarn2,bestCombo,crashExtra,storedCombo,sweptHit,bonus,
+                startedFromPad,camChanged,pausedFromPad};
+      })()`);
+      assert(/pts/.test(r.bestLabel), 'HUD Best does not show score: ' + r.bestLabel);
+      assert(/CAM 2/.test(r.camLabel), 'camera label did not update on C: ' + r.camLabel);
+      eq(r.lowWarn, 'LOW NITROUS', 'low warning text wrong');
+      eq(r.lowWarn2, 'NITROUS DEPLETED', 'depleted warning text wrong');
+      assert(r.bestCombo >= 4 && r.storedCombo >= 4, 'best chain was not recorded/persisted');
+      assert(/MAX CHAIN x/.test(r.crashExtra), 'crash summary missing max chain');
+      assert(r.sweptHit && r.bonus >= 150, 'swept boost strip trigger failed at high speed');
+      assert(r.startedFromPad, 'gamepad A did not start from menu');
+      assert(r.camChanged, 'gamepad Y did not cycle camera');
+      assert(r.pausedFromPad, 'gamepad Start did not pause');
+    }
+  },
+  {
     name: 'panels are semantic, keyboard operable and restore focus after re-render',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -1087,6 +1143,34 @@ export const suite = [
     }
   },
   {
+    name: 'traffic mixes car and van archetypes deterministically and renders them',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start({seed:0x2f6e2b1});
+        G.dist=6000; G.traffic.length=0; rngState=424242;
+        spawnTraffic(true);
+        const types=G.traffic.map(t=>t.type);
+        const hasCar=types.includes('car'), hasVan=types.includes('van');
+        const allValid=types.every(t=>t==='car'||t==='van');
+        // determinism: same seed + state gives same type sequence
+        const seq1=types.join(',');
+        G.traffic.length=0; rngState=424242; G.dist=6000;
+        spawnTraffic(true);
+        const seq2=G.traffic.map(t=>t.type).join(',');
+        // render both archetypes (move one of each into view)
+        G.traffic.length=0;
+        G.traffic.push({z:G.car.z+12,lat:-1.75,speed:20,tint:[1,1,1],latBase:-1.75,passed:false,sway:0,type:'car'});
+        G.traffic.push({z:G.car.z+30,lat:1.75,speed:18,tint:[1,1,1],latBase:1.75,passed:false,sway:0,type:'van'});
+        render(1/60);
+        return {hasCar,hasVan,allValid,seq1,seq2,vanTris:vanMesh.ni/3,glError:gl.getError()};
+      })()`);
+      assert(r.hasCar && r.hasVan && r.allValid, 'traffic archetype mix missing: ' + JSON.stringify(r));
+      eq(r.seq1, r.seq2, 'traffic archetype spawn is not deterministic');
+      assert(r.vanTris > 100, 'van mesh has no geometry');
+      eq(r.glError, 0, 'rendering both traffic archetypes raised a GL error');
+    }
+  },
+  {
     name: 'traffic stays fair, cars follow instead of overlapping and the slow-boat exploit is closed',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -1204,24 +1288,26 @@ export const suite = [
         const s0=sanitiseSave({best:{score:1}});
         const oldOK=!!s0.missions&&typeof s0.missions==='object'&&Object.keys(s0.missions).length===0;
         window.__start();
+        const totals0=SAVE.totals.dist;
         G.dist=1000; G.score=0; G.bonus=0; G.runStats={nearMisses:0,boostTime:0}; G.topSpeed=0;
         checkMissions();
-        const commuter={done:!!SAVE.missions.commuter,bonus:G.bonus,
+        const commuter={done:missionTier('commuter')>=1,bonus:G.bonus,career:SAVE.totals.dist-totals0,
           stored:(JSON.parse(localStorage.getItem('mr.save.v2')||'{}').missions||{}).commuter};
         G.runStats.nearMisses=3; G.runStats.boostTime=2; G.topSpeed=50;
         checkMissions();
-        const all=MISSIONS.every(m=>SAVE.missions[m.id]===true);
+        const all=MISSIONS.every(m=>missionTier(m.id)>=1);
         document.getElementById('btnPause').click();
         const panel=document.getElementById('panelCard').textContent;
         document.querySelector('[data-act="resume"]').click();
-        return {oldOK,commuter,all,panelHasCommuter:/COMMUTER/.test(panel),panelHasDone:/DONE/.test(panel)};
+        return {oldOK,commuter,all,panelHasCommuter:/COMMUTER/.test(panel),panelHasProgress:/\\d+%|READY/.test(panel)};
       })()`);
       assert(r.oldOK, 'old save without missions did not default cleanly');
       assert(r.commuter.done, 'distance mission did not complete');
-      assert(r.commuter.bonus >= 250, 'mission reward bonus missing');
-      assert(r.commuter.stored, 'mission completion was not persisted');
+      assert(r.commuter.bonus === 0, 'mission reward still inflates run score');
+      assert(r.commuter.career >= 250, 'mission career-distance reward missing');
+      assert(r.commuter.stored >= 1, 'mission completion was not persisted');
       assert(r.all, 'not all missions completed under the test conditions');
-      assert(r.panelHasCommuter && r.panelHasDone, 'pause panel does not show completed missions');
+      assert(r.panelHasCommuter && r.panelHasProgress, 'pause panel does not show mission progress');
     }
   },
   {
@@ -1433,23 +1519,59 @@ export const suite = [
         const city0=activeCity();
         const eq0=FOG_COL.every((v,i)=>Math.abs(v-city0.fog[i])<1e-9);
         const p0=G.atmoPhase, base=FOG_COL.slice();
-        G.dist=9000; updateAtmosphere();
+        G.dist=2000; updateAtmosphere();
         const pMid=G.atmoPhase, fogMid=FOG_COL.slice();
-        G.dist=12000; updateAtmosphere();
-        const p1=G.atmoPhase, fog1=FOG_COL.slice();
+        G.dist=4000; updateAtmosphere();
+        const pFall=G.atmoPhase;
+        G.dist=5000; updateAtmosphere();
+        const pCycle=G.atmoPhase;
         render(1/60);
         G.dist=0; SAVE.city=1; applyCity();
         const eqCity=FOG_COL.every((v,i)=>Math.abs(v-CITIES[1].fog[i])<1e-9);
-        G.dist=12000; updateAtmosphere(); startGame({daily:false});
+        G.dist=2000; updateAtmosphere(); startGame({daily:false});
         const resetP=G.atmoPhase;
-        return {eq0,p0,pMid,p1,base,fogMid,fog1,eqCity,city1Fog:CITIES[1].fog.slice(),resetP,resetFog:FOG_COL.slice()};
+        return {eq0,p0,pMid,pFall,pCycle,base,fogMid,eqCity,city1Fog:CITIES[1].fog.slice(),resetP,resetFog:FOG_COL.slice(),wetDiff:CITIES[2].wet>CITIES[3].wet};
       })()`);
       assert(r.eq0 && r.p0 === 0, 'distance 0 should match the city palette exactly');
-      assert(r.pMid > 0 && r.pMid < 1, 'mid-distance phase should be interpolating: ' + r.pMid);
-      assert(r.p1 > 0.99, 'far distance should reach the dawn phase');
-      assert(String(r.fog1) !== String(r.base), 'fog did not change with distance');
+      assert(r.pMid > 0.99, 'early-dawn phase should be active by 2 km: ' + r.pMid);
+      assert(r.pFall > 0 && r.pFall < 1, 'phase should fade back after 3 km: ' + r.pFall);
+      assert(r.pCycle < 0.05, 'atmosphere should cycle back to base by 5 km: ' + r.pCycle);
+      assert(String(r.fogMid) !== String(r.base), 'fog did not change with distance');
       assert(r.eqCity, 'changing city did not restore that city base palette');
       assert(r.resetP === 0 && String(r.resetFog) === String(r.city1Fog), 'new run did not reset the atmosphere');
+      assert(r.wetDiff, 'city wetness differentiators missing');
+    }
+  },
+  {
+    name: 'ghost pace, compact sampling and daily/normal separation',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start({seed:0x2f6e2b1});
+        window.__key('KeyW',true);
+        for(let i=0;i<120;i++){G.traffic.length=0;update(1/60);}
+        G.traffic.length=0; G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const normalGhost=SAVE.ghost;
+        const sampled=G.trace.length>=2 && G.trace[1][0]>=0.249 && G.trace[1][0]<=0.3;
+        window.__start({daily:true}); window.__key('KeyW',true);
+        for(let i=0;i<120;i++){G.traffic.length=0;update(1/60);}
+        G.traffic.length=0; G.traffic.push({z:G.car.z+2,lat:G.car.lat,speed:0,tint:[1,1,1],latBase:G.car.lat,passed:false,sway:0});
+        update(1/60);
+        const dailySeparate=!!(SAVE.dailyGhost&&SAVE.dailyGhostDate===utcDateStr()&&SAVE.ghost===normalGhost);
+        window.__start({daily:false});
+        for(let i=0;i<10;i++){G.traffic.length=0;update(1/60);}
+        updateHUD(0);
+        const hud=document.getElementById('ghostDelta');
+        const paceText=hud.textContent, paceVisible=hud.classList.contains('on');
+        render(1/60);
+        const glErr=gl.getError();
+        window.__key('KeyW',false);
+        return {sampled,dailySeparate,paceText,paceVisible,glErr,normalLen:normalGhost?normalGhost.length:0};
+      })()`);
+      assert(r.sampled, 'ghost trace is not sampled at the compact 0.25s interval');
+      assert(r.dailySeparate, 'daily ghost overwrote or replaced the normal ghost');
+      assert(r.paceVisible && /GHOST [+-]\d+ m/.test(r.paceText), 'ghost pace HUD missing: ' + r.paceText);
+      eq(r.glErr, 0, 'ghost render raised a GL error');
     }
   },
   {

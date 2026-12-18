@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>MIDNIGHT RUN</title>
+<style>{{STYLE}}</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="vig"></div>
+<div id="ui">
+  <div id="hud">
+    <div id="topL">
+      <div class="lbl">Distance</div>
+      <div class="stat"><div class="v num" id="distVal">0</div><div class="lbl">Metres</div></div>
+    </div>
+    <div id="topR">
+      <div class="lbl">Score</div>
+      <div class="stat"><div class="v num" id="scoreVal">0</div>
+      <div class="lbl" id="bestLbl" style="margin-top:10px;">Best 0</div></div>
+    </div>
+
+    <div id="meters">
+      <div class="row"><span class="lbl">Nitrous</span><span class="v num" id="boostVal">100%</span></div>
+      <div class="barwrap"><div id="boostFill"></div><div id="boostTicks"></div></div>
+      <div class="cap"><span class="lbl">Space · Nitro</span><span class="lbl" id="camLabel">CAM 1 · CHASE</span></div>
+    </div>
+
+    <div id="cluster">
+      <div id="dial">
+        <svg viewBox="0 0 200 200">
+          <defs>
+            <linearGradient id="tach" x1="0" y1="1" x2="1" y2="0">
+              <stop offset="0%" stop-color="#3ba7ff"/><stop offset="60%" stop-color="#5ff0ff"/>
+              <stop offset="85%" stop-color="#ffb648"/><stop offset="100%" stop-color="#ff3d6e"/>
+            </linearGradient>
+          </defs>
+          <circle cx="100" cy="100" r="86" fill="none" stroke="rgba(150,190,255,.12)" stroke-width="1"/>
+          <path id="tachBg" d="" fill="none" stroke="rgba(150,190,255,.14)" stroke-width="3" stroke-linecap="round"/>
+          <path id="tachArc" d="" fill="none" stroke="url(#tach)" stroke-width="3" stroke-linecap="round"/>
+          <g id="tachTicks"></g>
+        </svg>
+        <div class="spd"><div id="spdVal" class="num">0</div><div id="spdUnit">KM/H</div></div>
+        <div id="gear">GEAR 1</div>
+      </div>
+    </div>
+
+    <div id="hudButtons">
+      <button class="hudbtn" id="btnPhoto" title="Save photo (F)" aria-label="Save photo">PHOTO</button>
+      <button class="hudbtn" id="btnScores" title="Leaderboard" aria-label="Leaderboard">SCORES</button>
+      <button class="hudbtn" id="btnPause" title="Pause (P)" aria-label="Pause">II</button>
+    </div>
+    <div id="combo">NEAR MISS<small id="comboSub">x1</small></div>
+    <div id="ghostDelta" aria-live="off"></div>
+    <div id="flashMsg" aria-live="polite" role="status"></div>
+    <div id="warn">NITROUS DEPLETED</div>
+  </div>
+
+  <div id="menu" class="screen">
+    <h1 id="title">MIDNIGHT <b>RUN</b></h1>
+    <div id="rule"></div>
+    <div id="tagline">Neo-Tokyo Expressway · 03:00</div>
+    <div id="prompt">Click or press Enter to drive</div>
+    <div id="keys">
+      <span><b>W / ↑</b>Throttle</span><span><b>S / ↓</b>Brake</span>
+      <span><b>A D / ← →</b>Steer</span><span><b>SPACE</b>Nitrous</span>
+      <span><b>C</b>Camera</span><span><b>P</b>Pause</span>
+      <span><b>M</b>Audio</span><span><b>R</b>Restart</span>
+      <span><b>PAD</b>Stick / RT / A / Start</span>
+      <span id="touchHint" style="display:none"><b style="color:#ffb08a">TOUCH</b>Use the on-screen pads</span>
+    </div>
+    <div class="menubtns">
+      <button class="menubtn" id="menuDaily">Daily Run</button>
+      <button class="menubtn" id="menuGarage">Garage</button>
+      <button class="menubtn" id="menuSettings">Settings</button>
+      <button class="menubtn" id="menuScores">Leaderboard</button>
+    </div>
+    <div id="menuMissions" class="sub" style="margin-top:14px;font-size:10px;letter-spacing:.18em;color:rgba(190,215,255,.65);line-height:1.9;text-align:center"></div>
+    <div id="best">PERSONAL BEST — 0 M</div>
+  </div>
+
+  <div id="tutorial"><div class="tutcard">
+    <div class="lbl">TOUCH CONTROLS</div>
+    <p id="tutText">Use the left pads to steer and the right pads for throttle, brake and NITRO.</p>
+    <button type="button" class="btn2 pri" id="tutOk">GOT IT</button>
+  </div></div>
+
+  <div id="crash" class="screen">
+    <h2 id="crashTitle">WRECKED</h2>
+    <div id="crashStats">
+      <div>DISTANCE<b class="num" id="cDist">0</b></div>
+      <div>SCORE<b class="num" id="cScore">0</b></div>
+      <div>TOP SPEED<b class="num" id="cTop">0</b></div>
+    </div>
+    <div id="crashExtra"></div>
+    <div class="crash-actions">
+      <button class="menubtn pri" id="crashRetry">RETRY</button>
+      <button class="menubtn" id="crashSubmit">SUBMIT SCORE</button>
+      <button class="menubtn" id="crashPhoto">PHOTO</button>
+      <button class="menubtn" id="crashGarage">GARAGE</button>
+      <button class="menubtn" id="crashSettings">SETTINGS</button>
+      <button class="menubtn" id="crashScores">SCORES</button>
+      <button class="menubtn" id="crashMenu">MENU</button>
+      <button class="menubtn" id="crashNormal" hidden>SWITCH TO NORMAL</button>
+    </div>
+    <div id="crashHint">Press R or Enter to retry</div>
+  </div>
+
+  <div id="panel" role="dialog" aria-modal="true" aria-label="Menu"><div class="card" id="panelCard"></div></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <div id="touch">
+    <div class="tbtn" id="tLeft" data-k="KeyA" role="button" aria-label="Steer left" tabindex="-1">&#9664;</div>
+    <div class="tbtn" id="tRight" data-k="KeyD" role="button" aria-label="Steer right" tabindex="-1">&#9654;</div>
+    <div class="tbtn" id="tGas" data-k="KeyW" role="button" aria-label="Throttle" tabindex="-1">&#9650;</div>
+    <div class="tbtn" id="tBrake" data-k="KeyS" role="button" aria-label="Brake" tabindex="-1">&#9660;</div>
+    <div class="tbtn" id="tNitro" data-k="Space" role="button" aria-label="Nitrous" tabindex="-1">NITRO</div>
+    <div class="tlabel left">STEER</div>
+    <div class="tlabel right">THROTTLE</div>
+  </div>
+</div>
+<div id="boot" role="status" aria-live="assertive">INITIALISING</div>
+<script>{{SCRIPT}}</script>
+</body>
+</html>
