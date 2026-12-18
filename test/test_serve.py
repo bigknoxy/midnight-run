@@ -29,7 +29,9 @@ class StoreStub:
 
 class ServeUnitTests(unittest.TestCase):
     def setUp(self):
-        self.wal = pathlib.Path(tempfile.mkstemp(prefix='mr-wal-', suffix='.jsonl')[1])
+        fd, wal_path = tempfile.mkstemp(prefix='mr-wal-', suffix='.jsonl')
+        os.close(fd)
+        self.wal = pathlib.Path(wal_path)
         self.wal.write_text('')
         self._orig_wal = serve.WAL
         serve.WAL = self.wal
@@ -232,6 +234,67 @@ class ServeUnitTests(unittest.TestCase):
             [{'name': 'A', 'score': 99, 'submission_id': 'sid1', 'ts': 2}])
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]['score'], 99)
+
+    def test_http_routes_with_memory_store(self):
+        import http.client, threading
+        old_store, old_doc, old_wal = serve.STORE, serve.DOC, serve.WAL
+        old_limits = (serve.RATE_LIMIT_MAX, serve.RATE_LIMIT_WINDOW)
+        try:
+            serve.STORE = 'memory'
+            serve._mem_store.update({'revision': 0, 'value': {'entries': [], 'updated': 0}})
+            serve._board = None
+            serve._seen_sids.clear()
+            fd, wp = tempfile.mkstemp(prefix='mr-http-wal-', suffix='.jsonl'); os.close(fd)
+            serve.WAL = pathlib.Path(wp); serve.WAL.write_text('')
+            serve.RATE_LIMIT_MAX = 2; serve.RATE_LIMIT_WINDOW = 60
+            serve._rate_hits.clear(); serve._rate_global.clear()
+            srv = serve.BoundedThreadingTCPServer(('127.0.0.1', 0), serve.Handler, max_connections=16)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            host = ('127.0.0.1', port)
+            def req(method, path, body=None, headers=None):
+                c = http.client.HTTPConnection(*host, timeout=5)
+                c.request(method, path, body=body, headers=headers or {})
+                r = c.getresponse(); data = r.read(); hdr = dict(r.getheaders()); c.close()
+                return r.status, data, hdr
+            try:
+                st, body, hdr = req('GET', '/leaderboard.json')
+                self.assertEqual(st, 200); self.assertEqual(hdr.get('Access-Control-Allow-Origin'), '*')
+                self.assertEqual(req('OPTIONS', '/api/leaderboard')[0], 204)
+                self.assertEqual(req('GET', '/index.html')[0], 200)
+                self.assertEqual(req('HEAD', '/index.html')[0], 200)
+                self.assertEqual(req('GET', '/serve.py')[0], 404)
+                self.assertEqual(req('GET', '/.git/HEAD')[0], 404)
+                self.assertEqual(req('POST', '/api/leaderboard', 'not json', {'Content-Type': 'application/json'})[0], 400)
+                self.assertEqual(req('POST', '/api/leaderboard', json.dumps({'name': 'H', 'score': 1, 'dist': 1}),
+                                     {'Content-Type': 'application/json'})[0], 200)
+                self.assertEqual(req('POST', '/api/leaderboard', json.dumps({'name': 'H2', 'score': 2, 'dist': 2}),
+                                     {'Content-Type': 'application/json'})[0], 429)
+                serve.RATE_LIMIT_MAX = 100
+                self.assertEqual(req('POST', '/api/leaderboard', 'x' * 5000, {'Content-Type': 'application/json'})[0], 413)
+            finally:
+                srv.shutdown(); srv.server_close()
+                try: os.unlink(wp)
+                except OSError: pass
+        finally:
+            serve.STORE, serve.DOC, serve.WAL = old_store, old_doc, old_wal
+            serve.RATE_LIMIT_MAX, serve.RATE_LIMIT_WINDOW = old_limits
+
+    def test_file_store_survives_reload(self):
+        old_store, old_file = serve.STORE, serve.STORE_FILE
+        fd, fp = tempfile.mkstemp(prefix='mr-store-', suffix='.json'); os.close(fd); os.unlink(fp)
+        try:
+            serve.STORE = 'file'; serve.STORE_FILE = pathlib.Path(fp)
+            self.assertEqual(serve._store_get()['revision'], 0)
+            self.assertEqual(serve._store_put(0, {'entries': [{'name': 'A', 'score': 1}], 'updated': 1}).returncode, 0)
+            self.assertEqual(serve._store_put(0, {'entries': [], 'updated': 2}).returncode, 1)
+            j = serve._store_get()
+            self.assertEqual(j['revision'], 1)
+            self.assertEqual(j['value']['entries'][0]['name'], 'A')
+        finally:
+            serve.STORE, serve.STORE_FILE = old_store, old_file
+            try: os.unlink(fp)
+            except OSError: pass
 
     def test_static_allowlist_has_no_repo_internals(self):
         for name in serve.STATIC:

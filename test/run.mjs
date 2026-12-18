@@ -8,7 +8,10 @@
 import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { launch } from './harness.mjs';
-import { suite, mobileSuite, landscapeSuite, shortSuite } from './suite.mjs';
+import { suite, mobileSuite, landscapeSuite, shortSuite, smallSuite } from './suite.mjs';
+import net from 'node:net';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const ROOT = process.cwd().endsWith('/test') ? process.cwd().replace(/\/test$/, '') : process.cwd();
 const GAME_URL = 'file://' + ROOT + '/index.html';
@@ -53,24 +56,7 @@ head('Browser suite');
   } finally { await page.close(); }
 }
 
-// ---------- 3. phone-sized viewport ----------
-head('Phone viewport (412x689)');
-{
-  const phone = await launch({ width: 412, height: 689, mobile: true });
-  try {
-    for (const t of mobileSuite) {
-      try {
-        try { await phone.evaluate('localStorage.clear()'); } catch (e) { /* ignore */ }
-        phone.clearLogs();
-        await phone.goto(GAME_URL, 900);
-        await t.run(phone);
-        ok(t.name);
-      } catch (e) { bad(t.name, e); }
-    }
-  } finally { await phone.close(); }
-}
-
-// ---------- 3b. mobile landscape + short portrait ----------
+// ---------- 3. viewports (run in parallel) ----------
 async function runViewport(label, opts, tests) {
   head(label);
   const page = await launch(opts);
@@ -79,15 +65,79 @@ async function runViewport(label, opts, tests) {
       try {
         try { await page.evaluate('localStorage.clear()'); } catch (e) { /* ignore */ }
         page.clearLogs();
-        await page.goto(GAME_URL, 900);
+        await page.goto(GAME_URL, 600);
         await t.run(page);
         ok(t.name);
       } catch (e) { bad(t.name, e); }
     }
   } finally { await page.close(); }
 }
-await runViewport('Phone landscape (844x390)', { width: 844, height: 390, mobile: true }, landscapeSuite);
-await runViewport('Short phone portrait (375x560)', { width: 375, height: 560, mobile: true }, shortSuite);
+await Promise.all([
+  runViewport('Phone viewport (412x689)', { width: 412, height: 689, mobile: true }, mobileSuite),
+  runViewport('Phone landscape (844x390)', { width: 844, height: 390, mobile: true }, landscapeSuite),
+  runViewport('Short phone portrait (375x560)', { width: 375, height: 560, mobile: true }, shortSuite),
+  runViewport('Small phone (320x568)', { width: 320, height: 568, mobile: true }, smallSuite)
+]);
+
+// ---------- 3b. boot with localStorage blocked ----------
+head('Boot with localStorage blocked');
+{
+  const page = await launch({ width: 640, height: 360 });
+  try {
+    await page.addInitScript("Object.defineProperty(window,'localStorage',{configurable:true,get(){throw new Error('denied');}});");
+    await page.goto(GAME_URL, 300);
+    const r = await page.evaluate(`(function(){return {ready:window.__ready===true,state:G.state,name:SAVE.name,err:window.__err||null};})()`);
+    if (r.ready && r.state === 'menu' && r.name && !r.err) ok('boots with localStorage blocked at startup');
+    else bad('boots with localStorage blocked at startup', new Error(JSON.stringify(r)));
+  } catch (e) { bad('boots with localStorage blocked at startup', e); }
+  finally { await page.close(); }
+}
+
+// ---------- 3b2. real browser to HTTP service flow ----------
+head('Browser <-> HTTP leaderboard flow');
+{
+  const freePort = () => new Promise((res, rej) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => res(p)); });
+    srv.on('error', rej);
+  });
+  const port = await freePort();
+  const doc = 'leaderboard-test-http';
+  const proc = spawnSync('python3', ['-c', 'pass']); // ensure python present
+  const { spawn } = await import('node:child_process');
+  const svc = spawn('python3', ['serve.py'], {
+    cwd: ROOT, detached: true, stdio: 'ignore',
+    env: { ...process.env, PORT: String(port), LEADERBOARD_DOC: doc, LEADERBOARD_STORE: 'file', LEADERBOARD_LOG: '0' }
+  });
+  try {
+    let up = false;
+    for (let i = 0; i < 60 && !up; i++) {
+      try { await fetch(`http://127.0.0.1:${port}/index.html`); up = true; } catch (e) { await sleep(300); }
+    }
+    if (!up) throw new Error('http service did not start');
+    const page = await launch({ width: 1024, height: 576 });
+    try {
+      await page.goto(`http://127.0.0.1:${port}/index.html`, 600);
+      const r = await page.evaluate(`(async function(){
+        SAVE.name='HTTPTEST'; persist();
+        SAVE.scores=[{name:'HTTPTEST',score:777,dist:77,city:'neo',skin:'noir',ts:1}];
+        const refreshed=await refreshLeaderboard();
+        const submitted=await submitBest();
+        return {refreshed,submitted,ready:LB.ready,entries:LB.entries.length};
+      })()`);
+      if (r.refreshed && r.submitted && r.ready) {
+        await page.goto(`http://127.0.0.1:${port}/index.html`, 500);
+        const after = await page.evaluate(`(async function(){await refreshLeaderboard();return LB.entries.some(e=>e.name==='HTTPTEST');})()`);
+        if (after) ok('browser refresh -> submit -> reload sees the score over HTTP');
+        else bad('browser refresh -> submit -> reload sees the score over HTTP', new Error('score missing after reload'));
+      } else bad('browser refresh -> submit -> reload sees the score over HTTP', new Error(JSON.stringify(r)));
+    } finally { await page.close(); }
+  } catch (e) { bad('browser refresh -> submit -> reload sees the score over HTTP', e); }
+  finally {
+    try { process.kill(-svc.pid, 'SIGKILL'); } catch (e) { try { svc.kill('SIGKILL'); } catch (e2) {} }
+    for (const f of [doc + '.store.json', doc + '.wal.jsonl']) { try { fs.unlinkSync(path.join(ROOT, f)); } catch (e) {} }
+  }
+}
 
 // ---------- 3c. WebGL unavailable ----------
 head('WebGL unavailable');

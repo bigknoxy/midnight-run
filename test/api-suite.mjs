@@ -61,8 +61,7 @@ function post(body) {
 }
 
 export function available() {
-  const r = spawnSync('archon', ['state', 'list'], { encoding: 'utf-8' });
-  return r.status === 0;
+  return spawnSync('python3', ['--version']).status === 0;
 }
 
 export const apiSuite = [
@@ -265,8 +264,7 @@ export const apiSuite = [
         eq((await postRate(13)).status, 200, 'post after window should pass');
       } finally {
         svc.stop();
-        spawnSync('archon', ['state', 'delete', doc], { cwd: ROOT, stdio: 'ignore' });
-        try { fs.unlinkSync(path.join(ROOT, doc + '.wal.jsonl')); } catch (e) { /* ignore */ }
+        cleanupDoc(doc);
       }
     }
   },
@@ -292,7 +290,7 @@ export const apiSuite = [
 function spawnService({ port = PORT, doc = 'leaderboard-test', extraEnv = {} } = {}) {
   const proc = spawn('python3', ['serve.py'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), LEADERBOARD_DOC: doc, ...extraEnv },
+    env: { ...process.env, PORT: String(port), LEADERBOARD_DOC: doc, LEADERBOARD_STORE: 'file', ...extraEnv },
     stdio: 'ignore', detached: true
   });
   return {
@@ -311,7 +309,13 @@ export async function startService(opts = {}) {
   return { stop() { svc.stop(); } };
 }
 
+function cleanupDoc(doc) {
+  spawnSync('archon', ['state', 'delete', doc], { cwd: ROOT, stdio: 'ignore' });
+  for (const f of [doc + '.wal.jsonl', doc + '.store.json']) {
+    try { fs.unlinkSync(path.join(ROOT, f)); } catch (e) { /* ignore */ }
+  }
+}
+
 export function cleanup() {
-  spawnSync('archon', ['state', 'delete', 'leaderboard-test'], { cwd: ROOT, stdio: 'ignore' });
-  try { fs.unlinkSync(TEST_WAL); } catch (e) { /* ignore */ }
+  cleanupDoc('leaderboard-test');
 }

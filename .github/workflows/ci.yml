@@ -27,7 +27,7 @@ jobs:
       - name: Static validation + headless browser test suite
         run: |
           python3 tools/validate.py index.html
-          node test/run.mjs
+          node test/run.mjs --api
 
   build:
     name: Build site

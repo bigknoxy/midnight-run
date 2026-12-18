@@ -30,6 +30,10 @@ import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent
 DOC = os.environ.get('LEADERBOARD_DOC', 'leaderboard')
+STORE = os.environ.get('LEADERBOARD_STORE', 'archon').lower()   # archon | file | memory
+STORE_FILE = pathlib.Path(os.environ.get(
+    'LEADERBOARD_STORE_FILE',
+    str(ROOT / ('leaderboard.store.json' if DOC == 'leaderboard' else f'{DOC}.store.json'))))
 MAX_ENTRIES = 50
 MAX_DAILY_ENTRIES = 25
 MAX_TOTAL_ENTRIES = MAX_ENTRIES + MAX_DAILY_ENTRIES
@@ -90,6 +94,67 @@ _rate_lock = threading.Lock()
 _rate_hits = {}
 _rate_global = []
 _store_fail_until = 0.0
+_store_lock = threading.Lock()
+_mem_store = {'revision': 0, 'value': {'entries': [], 'updated': 0}}
+
+
+class _Result:
+    def __init__(self, returncode, stdout=''):
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+def _store_get():
+    """Raw store document {revision, value}; None on I/O failure."""
+    if STORE == 'memory':
+        with _store_lock:
+            return json.loads(json.dumps(_mem_store))
+    if STORE == 'file':
+        with _store_lock:
+            try:
+                j = json.loads(STORE_FILE.read_text())
+                return j if isinstance(j, dict) else None
+            except FileNotFoundError:
+                return {'revision': 0, 'value': {'entries': [], 'updated': 0}}
+            except (OSError, json.JSONDecodeError):
+                return None
+    r = _archon('get', DOC)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def _store_put(rev, payload):
+    """Optimistic write at revision *rev*. Returns an object with returncode."""
+    if STORE == 'memory':
+        with _store_lock:
+            if int(_mem_store.get('revision', 0) or 0) != rev:
+                return _Result(1)
+            _mem_store['revision'] = rev + 1
+            _mem_store['value'] = payload
+            return _Result(0)
+    if STORE == 'file':
+        with _store_lock:
+            cur = {'revision': 0}
+            try:
+                cur = json.loads(STORE_FILE.read_text())
+            except FileNotFoundError:
+                pass
+            except (OSError, json.JSONDecodeError):
+                return _Result(1)
+            if int(cur.get('revision', 0) or 0) != rev:
+                return _Result(1)
+            new = {'name': DOC, 'revision': rev + 1, 'value': payload, 'deleted': False}
+            try:
+                _atomic_write(STORE_FILE, json.dumps(new))
+            except OSError:
+                return _Result(1)
+            return _Result(0)
+    r = _archon('put', DOC, '--if-revision', str(rev), stdin=json.dumps(payload))
+    return r if r is not None else _Result(1)
 _metrics = {'requests': 0, 'posts': 0, 'rejected': 0, 'rate_limited': 0, 'duplicates': 0}
 _wal_lock = threading.Lock()      # guards every read/write/trim of the WAL file
 _load_lock = threading.Lock()     # serialises store reads (the CLI is slow and lock-hungry)
@@ -190,12 +255,11 @@ def _read_store():
     global _store_fail_until
     if time.time() < _store_fail_until:
         return [], 0, 0, False
-    r = _archon('get', DOC)
-    if r is None or r.returncode != 0:
+    j = _store_get()
+    if j is None:
         _store_fail_until = time.time() + STORE_FAIL_COOLDOWN
         return [], 0, 0, False
     try:
-        j = json.loads(r.stdout)
         value = j.get('value') or {}
         if not isinstance(value, dict):
             return [], 0, 0, False
@@ -295,7 +359,7 @@ def save_board():
             payload_entries = _merge_entries(stored, latest, wal_snapshot)
             payload = {'entries': payload_entries,
                        'updated': max(int(time.time() * 1000), latest_updated or 0)}
-            r = _archon('put', DOC, '--if-revision', str(rev), stdin=json.dumps(payload))
+            r = _store_put(rev, payload)
             if r is not None and r.returncode == 0:
                 with _lock:
                     if _board is not None:
@@ -692,6 +756,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path in STATIC:
             rel, ctype = STATIC[path]
             return self._serve_static(rel, ctype)
+        return self.send_error(404)
+
+    def do_HEAD(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path in STATIC:
+            rel, ctype = STATIC[path]
+            try:
+                size = (ROOT / rel).stat().st_size
+            except OSError:
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(size))
+            self.end_headers()
+            return
+        if path in ('/leaderboard.json', '/api/leaderboard', '/api/health'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         return self.send_error(404)
 
     def do_POST(self):

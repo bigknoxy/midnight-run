@@ -863,6 +863,230 @@ export const suite = [
     }
   },
   {
+    name: 'panels are semantic, keyboard operable and restore focus after re-render',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const menuSettings=document.getElementById('menuSettings');
+        menuSettings.focus(); menuSettings.click();
+        const panel=document.getElementById('panel');
+        const dialog=panel.getAttribute('role')==='dialog'&&panel.getAttribute('aria-modal')==='true'&&!!panel.getAttribute('aria-label');
+        const allButtons=[...panel.querySelectorAll('[data-act]')].every(el=>el.tagName==='BUTTON');
+        const firstFocus=document.activeElement&&document.activeElement.dataset?document.activeElement.dataset.act:null;
+        const units=document.querySelector('[data-act="units"]'); units.focus(); units.click();
+        const restored=document.activeElement&&document.activeElement.dataset.act==='units';
+        const focusables=[...panel.querySelectorAll('button:not([disabled]),input:not([disabled]),select:not([disabled])')].filter(el=>el.offsetParent!==null);
+        const last=focusables[focusables.length-1], first=focusables[0];
+        last.focus();
+        last.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}));
+        const trapped=document.activeElement===first;
+        window.dispatchEvent(new KeyboardEvent('keydown',{code:'Escape',bubbles:true}));
+        const closed=!panel.classList.contains('on');
+        const restoredOpener=document.activeElement===menuSettings;
+        // scores panel is semantic too
+        document.getElementById('btnScores').click();
+        const tabsSemantic=[...document.querySelectorAll('#panelCard [data-act^="tab-"]')].every(el=>el.tagName==='BUTTON'&&el.getAttribute('role')==='tab'&&el.getAttribute('aria-selected')!==null);
+        const scoresButtons=[...document.querySelectorAll('#panelCard [data-act]')].every(el=>el.tagName==='BUTTON');
+        document.querySelector('[data-act="close"]').click();
+        const live=document.getElementById('toast').getAttribute('aria-live')==='polite'&&document.getElementById('boot').getAttribute('aria-live')==='assertive';
+        const pauseLabel=document.getElementById('btnPause').getAttribute('aria-label');
+        const padLabels=['tLeft','tRight','tGas','tBrake','tNitro'].every(id=>!!document.getElementById(id).getAttribute('aria-label'));
+        const tutBtn=document.getElementById('tutOk').tagName==='BUTTON';
+        const mq=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        const reducedOK=DEFAULT_SAVE.reduceMotion===mq;
+        return {dialog,allButtons,firstFocus,restored,trapped,closed,restoredOpener,tabsSemantic,scoresButtons,live,pauseLabel,padLabels,tutBtn,reducedOK};
+      })()`);
+      assert(r.dialog, 'panel lacks dialog role/modal/aria-label');
+      assert(r.allButtons, 'settings panel still has non-button actions');
+      assert(r.firstFocus === 'units', 'panel did not focus its first control: ' + r.firstFocus);
+      assert(r.restored, 'focus was not restored after re-render');
+      assert(r.trapped, 'Tab did not wrap inside the dialog');
+      assert(r.closed && r.restoredOpener, 'Escape did not close and restore focus to the opener');
+      assert(r.tabsSemantic && r.scoresButtons, 'leaderboard controls are not semantic buttons/tabs');
+      assert(r.live && r.pauseLabel && r.padLabels && r.tutBtn, 'ARIA labels/live regions missing');
+      assert(r.reducedOK, 'reduced-motion default does not follow the OS preference');
+    }
+  },
+  {
+    name: 'lifecycle: hidden suspends audio/rendering and WebGL context loss recovers cleanly',
+    async run(p) {
+      const r = await p.evaluate(`(async function(){
+        window.__start({seed:0x2f6e2b1});
+        document.getElementById('btnPause').click();
+        const c0=window.__renderCalls();
+        frame(1/60);frame(1/60);frame(1/60);
+        const pausedRenders=window.__renderCalls()-c0;
+        document.querySelector('[data-act="resume"]').click();
+        toMenu();
+        const oldHidden=Object.getOwnPropertyDescriptor(document,'hidden');
+        Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+        const h0=window.__renderCalls();
+        frame(1/60);frame(1/60);
+        const hiddenRenders=window.__renderCalls()-h0;
+        await new Promise(r=>setTimeout(r,60));
+        const audioHidden=audio.ctx?audio.ctx.state:'none';
+        Object.defineProperty(document,'hidden',{configurable:true,get:()=>false});
+        document.dispatchEvent(new Event('visibilitychange'));
+        if(oldHidden)Object.defineProperty(document,'hidden',oldHidden); else delete document.hidden;
+        await new Promise(r=>setTimeout(r,40));
+        ctxLost=true;
+        const guardedData=window.__capturePhoto();
+        const guardedCapture=capturePhoto();
+        ctxLost=false;
+        window.__start({seed:0x2f6e2b1});
+        const armed=(()=>{const e=new Event('beforeunload',{cancelable:true});window.dispatchEvent(e);return e.defaultPrevented;})();
+        const ext=gl.getExtension('WEBGL_lose_context');
+        if(ext){ext.loseContext();await new Promise(r=>setTimeout(r,150));}
+        const lost={ctxLost,paused:G.paused,reload:!!document.getElementById('fatalReload'),
+          unload:(()=>{const e=new Event('beforeunload',{cancelable:true});window.dispatchEvent(e);return e.defaultPrevented;})(),
+          frames0:window.__frames};
+        await new Promise(r=>setTimeout(r,120));
+        lost.framesStopped=window.__frames===lost.frames0;
+        return {pausedRenders,hiddenRenders,audioHidden,guardedData,guardedCapture,armed,lost,hasExt:!!ext};
+      })()`);
+      eq(r.pausedRenders, 1, 'paused game kept rendering');
+      eq(r.hiddenRenders, 0, 'hidden page still rendered frames');
+      if (r.audioHidden !== 'none') eq(r.audioHidden, 'suspended', 'hidden page did not suspend audio');
+      assert(r.guardedData === '' && r.guardedCapture === false, 'photo not guarded while context is lost');
+      assert(r.armed, 'beforeunload was not armed while driving');
+      if (r.hasExt) {
+        assert(r.lost.ctxLost && r.lost.paused, 'context loss did not pause/halt');
+        assert(r.lost.reload, 'context-loss screen has no Reload button');
+        assert(!r.lost.unload, 'beforeunload still armed after context loss');
+        assert(r.lost.framesStopped, 'render loop kept running after context loss');
+      }
+    }
+  },
+  {
+    name: 'road uploads are snapped, render is pure and quality respects its cap',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start({seed:0x2f6e2b1});
+        G.traffic.length=0; update(1/60);
+        const from0=roadFromBuilt, ni0=roadMesh.ni;
+        G.car.z+=2; G.traffic.length=0; update(1/60);
+        const from1=roadFromBuilt, ni1=roadMesh.ni;
+        G.car.z+=10; G.traffic.length=0; update(1/60);
+        const from2=roadFromBuilt;
+        // render() must not spawn particles (impure); update() does while boosting
+        window.__start({seed:0x2f6e2b1});
+        G.car.speed=50; G.car.boost=100; keys.Space=true; keys.KeyW=true;
+        for(let i=0;i<4;i++){G.traffic.length=0;update(1/60);}
+        const pUpdate=G.particles.length;
+        const before=G.particles.length;
+        render(1/60);
+        const afterRender=G.particles.length;
+        window.__key('Space',false); window.__key('KeyW',false);
+        // quality cap: high FPS may not push resScale above MAX_RES_SCALE
+        const prevScale=resScale, prevQual=G.qualAt;
+        resScale=MAX_RES_SCALE*0.95; G.qualAt=0;
+        tuneQuality(120,10000);
+        const capped=resScale<=MAX_RES_SCALE+1e-6;
+        resScale=prevScale; G.qualAt=prevQual; resize();
+        return {from0,from1,ni0,ni1,from2,pUpdate,before,afterRender,capped,max:MAX_RES_SCALE,scale:resScale};
+      })()`);
+      eq(r.from0, r.from1, 'road rebuilt within the same 6 m cell');
+      eq(r.ni0, r.ni1, 'road mesh changed within the same cell');
+      assert(r.from2 !== r.from1, 'road did not rebuild after crossing a cell boundary');
+      assert(r.pUpdate > 1, 'boosting did not emit embers in update');
+      eq(r.afterRender, r.before, 'render() mutated particle state');
+      assert(r.capped, 'adaptive quality exceeded MAX_RES_SCALE');
+    }
+  },
+  {
+    name: 'camera tracks smoothly in road space and the sky basis follows the camera',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        window.__start({seed:0x2f6e2b1});
+        window.__key('KeyW',true);
+        for(let i=0;i<240;i++){G.traffic.length=0;update(1/60);}
+        const speed=G.car.speed;
+        const chaseDist=G.car.z-cam.z;
+        const lookAhead=cam.lz-G.car.z;
+        // hood camera should sit on the car, not metres behind it
+        G.camMode=1; cam.init=false;
+        for(let i=0;i<30;i++){G.traffic.length=0;updateCamera(1/60);}
+        const hoodDist=G.car.z-cam.z;
+        // Cam 2 lateral offset must move smoothly, not sign-snap
+        G.camMode=2; cam.init=false;
+        let maxStep=0, last=null, maxOffset=0;
+        for(let i=0;i<120;i++){
+          G.car.latVel=(i%2?1:-1)*2;
+          updateCamera(1/60);
+          maxOffset=Math.max(maxOffset,Math.abs(cam.offset));
+          if(last!==null)maxStep=Math.max(maxStep,Math.abs(cam.offset-last));
+          last=cam.offset;
+        }
+        G.camMode=0; cam.init=false;
+        updateCamera(1/60); render(1/60);
+        // sky basis is orthonormal and points along the view direction
+        const bb=skyBasisFromView(mView);
+        const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+        const eye=[cam.x+cam.shakeX,cam.y+cam.shakeY,cam.z], at=[cam.lx,cam.ly,cam.lz];
+        const dir=[at[0]-eye[0],at[1]-eye[1],at[2]-eye[2]];
+        const dl=Math.hypot(...dir); for(let i=0;i<3;i++)dir[i]/=dl;
+        const fwdDot=dot(bb.fwd,dir);
+        const ortho=Math.abs(dot(bb.right,bb.up))+Math.abs(dot(bb.right,bb.fwd))+Math.abs(dot(bb.up,bb.fwd));
+        cam.roll=0.25; render(1/60);
+        return {speed,chaseDist,lookAhead,hoodDist,maxStep,maxOffset,fwdDot,ortho,glError:gl.getError()};
+      })()`);
+      assert(r.speed > 45, 'car did not reach speed for camera test');
+      assert(r.chaseDist < 15, 'chase camera lags too far behind at speed: ' + r.chaseDist);
+      assert(r.lookAhead > 1, 'chase camera looks behind the car: ' + r.lookAhead);
+      assert(r.hoodDist < 1.5, 'hood camera sits behind the car: ' + r.hoodDist);
+      assert(r.maxStep < 0.3 && r.maxOffset <= 2.65, 'Cam 2 lateral offset snaps: step ' + r.maxStep);
+      assert(r.fwdDot > 0.99 && r.ortho < 0.01, 'sky basis does not match the camera view');
+      eq(r.glError, 0, 'render with rolled camera raised a GL error');
+    }
+  },
+  {
+    name: 'speed curve reaches all gears, boost falloff is smooth and drift/near-miss pay off',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        // all 6 gears under normal throttle (clear traffic each step so the run is deterministic)
+        window.__start({seed:0x2f6e2b1});
+        window.__key('KeyW',true);
+        for(let i=0;i<900;i++){G.traffic.length=0;update(1/60);}
+        const topSpeed=G.car.speed, gear=gearIdx;
+        window.__key('KeyW',false);
+        // boost-end/overspeed bleeds smoothly instead of snapping to MAXS
+        window.__start({seed:0x2f6e2b1});
+        G.car.speed=95; G.traffic.length=0;
+        update(1/60);
+        const afterOne=G.car.speed;
+        for(let i=0;i<60;i++){G.traffic.length=0;update(1/60);}
+        const afterSec=G.car.speed;
+        // drift rewards score + nitrous
+        window.__start({seed:0x2f6e2b1});
+        G.car.speed=45; G.car.steer=1; G.car.latVel=8; G.car.boost=50; G.bonus=0;
+        world.boosts.length=0; window.__key('KeyD',true);
+        for(let i=0;i<30;i++){G.traffic.length=0;update(1/60);}
+        const drift={bonus:G.bonus,boost:G.car.boost};
+        window.__key('KeyD',false);
+        // near-miss: a real close shave triggers and refills nitrous; an old adjacent lane does not
+        window.__start({seed:0x2f6e2b1});
+        G.traffic.length=0; G.bonus=0; G.car.boost=50; G.car.lat=0;
+        G.traffic.push({z:G.car.z-0.1,lat:2.1,speed:G.car.speed,tint:[1,1,1],latBase:2.1,passed:false,sway:0});
+        update(1/60);
+        const near={combo:G.combo,bonus:G.bonus,boost:G.car.boost};
+        window.__start({seed:0x2f6e2b1});
+        G.traffic.length=0; G.bonus=0; G.car.lat=0;
+        G.traffic.push({z:G.car.z-0.1,lat:3.2,speed:G.car.speed,tint:[1,1,1],latBase:3.2,passed:false,sway:0});
+        update(1/60);
+        const far={combo:G.combo,bonus:G.bonus};
+        return {topSpeed,gear,afterOne,afterSec,drift,near,far,maxs:MAXS,boostmax:BOOSTMAX};
+      })()`);
+      assert(r.topSpeed > 72, 'normal throttle cannot reach the top speed range: ' + r.topSpeed);
+      eq(r.gear, 5, 'top gear (6) is not reachable under normal throttle');
+      assert(r.afterOne > 90, 'overspeed snapped to MAXS on the first frame: ' + r.afterOne);
+      assert(r.afterSec > 70 && r.afterSec < r.afterOne && r.afterSec <= r.maxs + 0.1, 'overspeed decay is not smooth: ' + r.afterSec);
+      assert(r.drift.bonus > 1, 'drifting awards no score');
+      assert(r.drift.boost > 50.5, 'drifting does not recharge nitrous');
+      assert(r.near.combo === 1 && r.near.bonus > 0, 'close near-miss did not trigger');
+      assert(r.near.boost > 60, 'near-miss did not refill nitrous');
+      assert(r.far.combo === 0 && r.far.bonus === 0, 'old wide threshold still awards a safe adjacent lane');
+    }
+  },
+  {
     name: 'traffic stays fair, cars follow instead of overlapping and the slow-boat exploit is closed',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -1075,6 +1299,61 @@ export const suite = [
     }
   },
   {
+    name: 'offline queue drops permanent 4xx, keeps transient failures and continues past bad items',
+    async run(p) {
+      const r = await p.evaluate(`(async function(){
+        const orig=window.fetch;
+        try{
+          window.__start({seed:0x2f6e2b1});
+          LB.endpoint='https://lb.test'; LB.ready=true; LB.entries=[]; SAVE.pendingSubs=[]; SAVE.name='ME';
+          SAVE.scores=[{name:'ME',score:100,dist:50,city:'neo',skin:'noir',ts:1}];
+          // direct submit with permanent 400 must not queue
+          window.fetch=function(){return Promise.resolve({ok:false,status:400,json:()=>Promise.resolve({})});};
+          const rej=await submitBest();
+          const queuedAfterReject=(SAVE.pendingSubs||[]).length;
+          // flush: first item 400 (dropped), second item succeeds -> queue empties, not blocked
+          SAVE.pendingSubs=[
+            {name:'BAD',score:5,dist:1,city:'',skin:'',daily:'',submission_id:'bad1',ts:1},
+            {name:'GOOD',score:200,dist:100,city:'neo',skin:'noir',daily:'',submission_id:'good1',ts:2}
+          ];
+          persist();
+          let goodPosted=false;
+          window.fetch=function(url,opts){
+            const b=JSON.parse(opts.body);
+            if(b.submission_id==='bad1')return Promise.resolve({ok:false,status:400,json:()=>Promise.resolve({})});
+            goodPosted=true;
+            return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve({ok:true,
+              entries:[{name:'GOOD',score:200,dist:100,city:'neo',skin:'noir',ts:3}],updated:7})});
+          };
+          await flushPendingSubs();
+          const afterFlush={pending:(SAVE.pendingSubs||[]).length,goodPosted,lb:LB.entries.length};
+          // transient failure keeps item
+          SAVE.pendingSubs=[{name:'LATER',score:50,dist:20,city:'',skin:'',daily:'',submission_id:'later1',ts:4}];
+          window.fetch=function(){return Promise.reject(new Error('offline'));};
+          await flushPendingSubs();
+          const kept=(SAVE.pendingSubs||[]).length;
+          const keptSid=SAVE.pendingSubs[0]&&SAVE.pendingSubs[0].submission_id;
+          // online refreshes the board document before flushing
+          let refreshed=false, flushedAfterRefresh=false;
+          const origRefresh=refreshLeaderboard;
+          refreshLeaderboard=function(){refreshed=true;return Promise.resolve(false);};
+          window.fetch=function(){flushedAfterRefresh=true;return Promise.reject(new Error('x'));};
+          window.dispatchEvent(new Event('online'));
+          await new Promise(r=>setTimeout(r,60));
+          refreshLeaderboard=origRefresh;
+          return {rej,queuedAfterReject,afterFlush,kept,keptSid,refreshed,flushedAfterRefresh};
+        }finally{window.fetch=orig;}
+      })()`);
+      assert(r.rej === false && r.queuedAfterReject === 0, 'permanent 400 submission was queued');
+      eq(r.afterFlush.pending, 0, 'flush did not clear the queue');
+      assert(r.afterFlush.goodPosted, 'valid queued item was blocked by the 400 item');
+      eq(r.afterFlush.lb, 1, 'valid queued item did not update the board');
+      eq(r.kept, 1, 'transient failure dropped the queued item');
+      eq(r.keptSid, 'later1', 'transient retry lost the submission_id');
+      assert(r.refreshed, 'online event did not refresh the leaderboard document first');
+    }
+  },
+  {
     name: 'Submit best respects the Daily tab and posts the Daily run',
     async run(p) {
       const r = await p.evaluate(`(async function(){
@@ -1237,6 +1516,49 @@ export const suite = [
     }
   },
   {
+    name: 'tunnel props are emitted once, barriers span their chunk and lamp arms reach their heads',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        const saved={barriers:world.barriers.slice(),lights:world.lights.slice(),gantries:world.gantries.slice(),tunnels:world.tunnels.slice()};
+        world.barriers=[];world.lights=[];world.gantries=[];
+        world.tunnels=[{c:0,z0:0,z1:CHUNK,edge:0}];
+        buildProps();
+        const tunnelTris=propsMesh.ni/3;
+        world.tunnels=[];
+        world.barriers=[{z0:0,z1:CHUNK,side:1}];
+        buildProps();
+        let minZ=1e9,maxZ=-1e9;
+        for(let i=0;i<propsMesh.nv;i++){const z=propsMesh.v[i*12+2];if(z<minZ)minZ=z;if(z>maxZ)maxZ=z;}
+        const bf=roadFrame(CHUNK*0.5,{});
+        const barrierCenterZ=bf.cz+bf.rz*BARRIER;
+        world.barriers=[];
+        const lz=5, side=-1;
+        world.lights=[{z:lz,side}];
+        buildProps();
+        const f=roadFrame(lz,{});
+        const hx=f.cx+f.rx*side*(BARRIER+0.55), hz=f.cz+f.rz*side*(BARRIER+0.55);
+        const ax=f.cx+f.rx*side*(BARRIER-1.6), az=f.cz+f.rz*side*(BARRIER-1.6);
+        const hy=f.cy+9.2-0.42;
+        let minArm=1e9;
+        for(let i=0;i<propsMesh.nv;i++){
+          const x=propsMesh.v[i*12],y=propsMesh.v[i*12+1],z=propsMesh.v[i*12+2];
+          // distance to the expected lamp-head point
+          const d=Math.hypot(x-ax,y-hy,z-az);if(d<minArm)minArm=d;
+        }
+        world.barriers=saved.barriers;world.lights=saved.lights;world.gantries=saved.gantries;world.tunnels=saved.tunnels;
+        buildProps();
+        return {tunnelTris,chunk:CHUNK,minZ:+minZ.toFixed(1),maxZ:+maxZ.toFixed(1),barrierCenterZ:+barrierCenterZ.toFixed(1),minArm:+minArm.toFixed(2),glError:gl.getError()};
+      })()`);
+      // one tunnel chunk: 2 walls + 4 wall strips + 1 ceiling + 4 lamps + 2 portal boxes = 13 boxes = 156 triangles
+      eq(r.tunnelTris, 156, 'tunnel props were duplicated or missing');
+      const span=r.maxZ-r.minZ, mid=(r.maxZ+r.minZ)/2;
+      assert(span > r.chunk - 3 && span <= r.chunk + 0.5, 'barrier length is wrong: ' + span);
+      assert(Math.abs(mid - r.barrierCenterZ) < 1.5, 'barrier is not centred on its chunk: mid ' + mid + ' vs ' + r.barrierCenterZ);
+      assert(r.minArm < 1.2, 'lamp arm does not reach the lamp head: ' + r.minArm);
+      eq(r.glError, 0, 'prop build raised a GL error');
+    }
+  },
+  {
     name: 'every procedural mesh has outward-consistent triangle winding',
     async run(p) {
       const r = await p.evaluate(`(function(){
@@ -1366,6 +1688,68 @@ export const mobileSuite = [
     }
   },
   {
+    name: 'touch controls: auto-accelerate, ramp sensitivity, thumb-slide and paused hands-aware tutorial',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        // tutorial pauses the run and uses handed copy
+        SAVE.touchTutorial=false; SAVE.leftHanded=true; SAVE.autoAccelerate=true; persist();
+        document.body.classList.add('lefty');
+        window.__start({seed:0x2f6e2b1});
+        const tut=document.getElementById('tutorial');
+        const tutShown=tut.classList.contains('on');
+        const tutText=document.getElementById('tutText').textContent;
+        const pausedWithTut=G.paused;
+        const dist0=G.dist;
+        for(let i=0;i<20;i++)frame(1/60);
+        const distTut=G.dist;
+        document.getElementById('tutOk').click();
+        const resumed=!G.paused&&!tut.classList.contains('on');
+        // auto-accelerate moves without pressing throttle; turning it off does not
+        window.__start({seed:0x2f6e2b1});
+        for(let i=0;i<120;i++){G.traffic.length=0;update(1/60);}
+        const autoSpeed=G.car.speed;
+        SAVE.autoAccelerate=false; persist();
+        window.__start({seed:0x2f6e2b1});
+        for(let i=0;i<40;i++){G.traffic.length=0;update(1/60);}
+        const manualSpeed=G.car.speed;
+        SAVE.autoAccelerate=true; persist();
+        // sensitivity ramp: low < normal < high
+        SAVE.touchTutorial=true; persist();
+        function steerAfter(sens){
+          SAVE.touchSensitivity=sens;
+          window.__start({seed:0x2f6e2b1});
+          touchKeys.KeyD=true; keys.KeyD=true;
+          for(let i=0;i<6;i++){G.traffic.length=0;update(1/60);}
+          const s=G.car.steer;
+          touchKeys.KeyD=false; keys.KeyD=false;
+          return s;
+        }
+        const low=steerAfter('low'), normal=steerAfter('normal'), high=steerAfter('high');
+        // thumb-slide from left pad to right pad switches steering without lifting
+        SAVE.touchSensitivity='normal';
+        window.__start({seed:0x2f6e2b1});
+        const pad=document.getElementById('touch');
+        const tl=document.getElementById('tLeft'), tr=document.getElementById('tRight');
+        const rl=tl.getBoundingClientRect(), rr=tr.getBoundingClientRect();
+        tl.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerId:31,clientX:rl.left+rl.width/2,clientY:rl.top+rl.height/2}));
+        const slid0=keys.KeyA===true&&keys.KeyD!==true;
+        window.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:31,clientX:rr.left+rr.width/2,clientY:rr.top+rr.height/2}));
+        const slid1=keys.KeyA===false&&keys.KeyD===true&&tr.classList.contains('act')&&!tl.classList.contains('act');
+        window.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:31,clientX:rr.left+rr.width/2,clientY:rr.top+rr.height/2}));
+        const slidEnd=keys.KeyD===false&&!tr.classList.contains('act');
+        return {tutShown,tutText,pausedWithTut,dist0,distTut,resumed,autoSpeed,manualSpeed,low,normal,high,slid0,slid1,slidEnd};
+      })()`);
+      assert(r.tutShown && r.pausedWithTut, 'tutorial did not pause the run');
+      assert(/right pads to steer/.test(r.tutText), 'tutorial copy ignores left-handed mode: ' + r.tutText);
+      eq(r.distTut, r.dist0, 'the run advanced behind the tutorial');
+      assert(r.resumed, 'dismissing the tutorial did not resume');
+      assert(r.autoSpeed > 20, 'auto-accelerate did not move the car: ' + r.autoSpeed);
+      assert(r.manualSpeed < 5, 'turning auto-accelerate off did not stop automatic throttle: ' + r.manualSpeed);
+      assert(r.high > r.normal + 0.05 && r.normal > r.low + 0.05, 'touch sensitivity ramp is not ordered: ' + [r.low, r.normal, r.high]);
+      assert(r.slid0 && r.slid1 && r.slidEnd, 'thumb-slide steering did not switch/release cleanly: ' + JSON.stringify(r));
+    }
+  },
+  {
     name: 'touch tutorial appears once and left-handed/sensitivity settings work',
     async run(p) {
       const first = await p.evaluate(`(function(){
@@ -1392,13 +1776,13 @@ export const mobileSuite = [
         const dial=box('dial'), gasB=box('tGas'), nitro=box('tNitro'), topR=box('topR'), leftB=box('tLeft');
         const layoutOK=!overlap(dial,gasB)&&!overlap(dial,nitro)&&!overlap(gasB,topR)&&!overlap(leftB,topR);
         SAVE.touchSensitivity='low'; persist();
-        window.__start(); window.__key('KeyD',true);
+        window.__start(); keys.KeyD=true; touchKeys.KeyD=true;
         for(let i=0;i<6;i++)update(1/60);
-        const low=G.car.steer; window.__key('KeyD',false);
+        const low=G.car.steer; keys.KeyD=false; touchKeys.KeyD=false;
         SAVE.touchSensitivity='high'; persist();
-        window.__start(); window.__key('KeyD',true);
+        window.__start(); keys.KeyD=true; touchKeys.KeyD=true;
         for(let i=0;i<6;i++)update(1/60);
-        const high=G.car.steer; window.__key('KeyD',false);
+        const high=G.car.steer; keys.KeyD=false; touchKeys.KeyD=false;
         const stored=JSON.parse(localStorage.getItem('mr.save.v2')||'{}');
         return {before,shown,dismissed,lefty:SAVE.leftHanded,swapped:gas1<left1&&left0<gas0,layoutOK,
                 low,high,storedTut:stored.touchTutorial,storedLeft:stored.leftHanded,storedSens:stored.touchSensitivity};
@@ -1490,6 +1874,30 @@ export const shortSuite = [
       assert(!r.overlapTopRGas, 'the throttle pad overlaps the score readout on a short phone');
       assert(!r.overlapLeftMeters, 'the steer pad overlaps the nitrous meter on a short phone');
       for (const k of ['metersGas','dialLeft','dialNitro']) assert(!r.lefty[k], 'left-handed short-phone overlap: ' + k);
+    }
+  }
+];
+
+/* Small 320px phone viewport. */
+export const smallSuite = [
+  {
+    name: '320px phone layout keeps HUD and touch controls clear',
+    async run(p) {
+      const r = await p.evaluate(`(function(){
+        function box(id){const e=document.getElementById(id);const b=e.getBoundingClientRect();
+          return {l:b.left,t:b.top,r:b.right,b:b.bottom};}
+        function ov(a,b){return !(a.r<=b.l||b.r<=a.l||a.b<=b.t||b.b<=a.t);}
+        window.__start();
+        const photo=box('btnPhoto'),scores=box('btnScores'),pause=box('btnPause'),topL=box('topL'),topR=box('topR');
+        const dial=box('dial'),meters=box('meters'),left=box('tLeft'),gas=box('tGas'),brake=box('tBrake'),nitro=box('tNitro');
+        const overlaps=[ov(photo,scores),ov(scores,pause),ov(photo,pause),ov(photo,topL),
+          ov(topR,photo),ov(topR,scores),ov(topR,pause),ov(left,meters),ov(dial,nitro),ov(gas,nitro)];
+        return {overlaps:overlaps.some(Boolean),list:overlaps,vw:innerWidth,vh:innerHeight,
+          small:[photo.w,scores.w,pause.w].some(w=>w<44)};
+      })()`);
+      eq(r.vw, 320, 'small suite not at 320px');
+      assert(!r.overlaps, '320px layout overlap: ' + JSON.stringify(r.list));
+      assert(!r.small, 'a HUD button is narrower than 44px');
     }
   }
 ];

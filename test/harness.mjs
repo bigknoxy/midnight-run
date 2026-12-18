@@ -44,7 +44,8 @@ export async function launch({ width = 1024, height = 576, mobile = false, port,
     await sleep(250);
   }
   if (!list || !list.length) {
-    chrome.kill('SIGKILL');
+    try { process.kill(-chrome.pid, 'SIGKILL'); } catch (e) { try { chrome.kill('SIGKILL'); } catch (e2) { /* ignore */ } }
+    try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) { /* ignore */ }
     throw new Error('chrome did not start\n' + stderr.slice(-1500));
   }
 
@@ -94,6 +95,7 @@ export async function launch({ width = 1024, height = 576, mobile = false, port,
   const api = {
     logs,
     clearLogs() { logs.length = 0; },
+    async addInitScript(source) { await send('Page.addScriptToEvaluateOnNewDocument', { source }); },
     errors: () => logs.filter(l => l.type === 'exception' || l.type === 'error' || l.type === 'log:error'),
     async waitFor(expression, timeoutMs = 15000) {
       const deadline = Date.now() + timeoutMs;
