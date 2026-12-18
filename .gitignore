@@ -10,3 +10,8 @@ leaderboard.wal.jsonl
 # python bytecode
 __pycache__/
 *.pyc
+
+# leaderboard service local/test artifacts
+*.store.json
+*.store.json.*.tmp
+leaderboard.json.tmp

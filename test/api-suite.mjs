@@ -314,6 +314,11 @@ function cleanupDoc(doc) {
   for (const f of [doc + '.wal.jsonl', doc + '.store.json']) {
     try { fs.unlinkSync(path.join(ROOT, f)); } catch (e) { /* ignore */ }
   }
+  try {
+    for (const f of fs.readdirSync(ROOT)) {
+      if (f.startsWith(doc + '.store.json.') && f.endsWith('.tmp')) fs.unlinkSync(path.join(ROOT, f));
+    }
+  } catch (e) { /* ignore */ }
 }
 
 export function cleanup() {
