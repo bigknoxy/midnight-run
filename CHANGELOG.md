@@ -31,3 +31,7 @@ with the standalone game file attached.
 ## 1.0.6
 
 - Automated version bump after the v1.0.5 release.
+
+## 1.0.7
+
+- Automated version bump after the v1.0.6 release.
